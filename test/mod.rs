@@ -494,6 +494,47 @@ mod value_tests {
     }
 
     #[test]
+    fn huge_memo_id_does_not_allocate_up_to_it() {
+        // NONE, LONG_BINPUT 0x7fffffff, STOP. Growing a dense memo to that id
+        // needs tens of GiB; the entry must be stored without doing so.
+        let data = b"N\x72\xff\xff\xff\x7f.";
+        assert_eq!(value_from_slice(data, Default::default()).unwrap(), Value::None);
+    }
+
+    #[test]
+    fn far_memo_ids_round_trip_through_get() {
+        // (1 LONG_BINPUT 0x7fffffff, 2 BINPUT 3, LONG_BINGET 0x7fffffff, BINGET 3)
+        // tuple: both the far and the near id resolve.
+        let data = b"(K\x01r\xff\xff\xff\x7fK\x02q\x03j\xff\xff\xff\x7fh\x03t.";
+        let expected = Value::Tuple(vec![Value::I64(1), Value::I64(2), Value::I64(1), Value::I64(2)].into());
+        assert_eq!(value_from_slice(data, Default::default()).unwrap(), expected);
+    }
+
+    #[test]
+    fn stepped_memo_ids_do_not_grow_the_memo_to_them() {
+        // Each LONG_BINPUT names an id just past the previous one plus the
+        // dense slack; ids must not drag the dense memo along with them.
+        let mut data = vec![b'N'];
+        let mut id: u32 = 0;
+        for _ in 0..140_000 {
+            id += 4097;
+            data.push(b'r');
+            data.extend_from_slice(&id.to_le_bytes());
+        }
+        data.push(b'.');
+        assert_eq!(value_from_slice(&data, Default::default()).unwrap(), Value::None);
+    }
+
+    #[test]
+    fn memoize_counts_far_entries() {
+        // MARK, None LONG_BINPUT 5000, 1 MEMOIZE (id 1, since one entry
+        // exists), BINGET 1, LONG_BINGET 5000, TUPLE.
+        let data = b"(Nr\x88\x13\x00\x00K\x01\x94h\x01j\x88\x13\x00\x00t.";
+        let expected = Value::Tuple(vec![Value::None, Value::I64(1), Value::I64(1), Value::None].into());
+        assert_eq!(value_from_slice(data, Default::default()).unwrap(), expected);
+    }
+
+    #[test]
     fn nested_unresolved_global_errors_by_default() {
         // `((unresolved_global,),)` -- a global nested two tuples deep. The old
         // converter errored on an unresolved global at any depth; the single-pass

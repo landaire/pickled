@@ -268,6 +268,10 @@ impl DeOptions {
     }
 }
 
+/// How far past the end of the dense memo an id may land before it is stored
+/// sparsely instead of growing the vec.
+const MEMO_DENSE_SLACK: usize = 4096;
+
 /// Decodes pickle streams into values.
 pub struct Deserializer<R: Read> {
     rdr: BufReader<R>,
@@ -280,6 +284,11 @@ pub struct Deserializer<R: Read> {
     // avoids the per-node overhead of a BTreeMap over a large memo. Absent
     // slots are `None`.
     memo: Vec<Option<Item>>,
+    // Memo entries whose ids lie far beyond `memo`'s end; see `memo_insert`.
+    memo_sparse: BTreeMap<MemoId, Item>,
+    // Occupied ids across `memo` and `memo_sparse`, which is the next id
+    // MEMOIZE assigns (Python's `len(memo)`).
+    memo_count: usize,
     stack: Vec<Item>,                // topmost items on the stack
     stacks: Vec<Vec<Item>>,          // items further down the stack, between MARKs
     strings_rc: HashMap<Vec<u8>, V>, // content-dedup of decoded strings
@@ -297,6 +306,8 @@ impl<R: Read> Deserializer<R> {
             pos: 0,
             value: None,
             memo: Vec::new(),
+            memo_sparse: BTreeMap::new(),
+            memo_count: 0,
             stack: Vec::with_capacity(128),
             stacks: Vec::with_capacity(16),
             options,
@@ -357,20 +368,45 @@ impl<R: Read> Deserializer<R> {
     /// ```
     pub fn reset_memo(&mut self) {
         self.memo.clear();
+        self.memo_sparse.clear();
+        self.memo_count = 0;
     }
 
     fn memo_get(&self, id: MemoId) -> Option<&Item> {
-        self.memo.get(id as usize).and_then(Option::as_ref)
+        match self.memo.get(id as usize) {
+            Some(slot) => slot.as_ref(),
+            None => self.memo_sparse.get(&id),
+        }
     }
 
-    /// Insert (or overwrite) a memo entry, growing the backing vec with `None`
-    /// holes as needed.
+    /// Insert (or overwrite) a memo entry. The dense vec may grow to at most
+    /// `MEMO_DENSE_SLACK` slots past the number of occupied entries; ids
+    /// beyond that go to `memo_sparse`. Each insert adds at most one entry, so
+    /// the vec stays proportional to the input no matter which ids it names.
     fn memo_insert(&mut self, id: MemoId, item: Item) {
         let idx = id as usize;
-        if idx >= self.memo.len() {
+        if idx < self.memo.len() {
+            let slot = &mut self.memo[idx];
+            if slot.is_none() {
+                self.memo_count += 1;
+            }
+            *slot = Some(item);
+        } else if idx <= self.memo_count + MEMO_DENSE_SLACK {
             self.memo.resize_with(idx + 1, || None);
+            self.memo[idx] = Some(item);
+            if self.memo_sparse.remove(&id).is_none() {
+                self.memo_count += 1;
+            }
+            // Sparse entries the vec now covers move into it, so lookups by
+            // index never miss them.
+            let len = self.memo.len() as MemoId;
+            let moved: Vec<MemoId> = self.memo_sparse.range(..len).map(|(k, _)| *k).collect();
+            for k in moved {
+                self.memo[k as usize] = self.memo_sparse.remove(&k);
+            }
+        } else if self.memo_sparse.insert(id, item).is_none() {
+            self.memo_count += 1;
         }
-        self.memo[idx] = Some(item);
     }
 
     /// Decode a Value from this pickle.  This is different from going through
@@ -526,7 +562,7 @@ impl<R: Read> Deserializer<R> {
                     self.memoize_next(memo_id)?;
                 }
                 Opcode::Memoize => {
-                    let memo_id = self.memo.len();
+                    let memo_id = self.memo_count;
                     self.memoize_next(memo_id as MemoId)?;
                 }
 
