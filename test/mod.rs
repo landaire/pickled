@@ -1471,6 +1471,35 @@ mod value_tests {
     }
 
     #[test]
+    fn collections_mappings_decode_as_dicts() {
+        let cases: [(&[u8], Value); 4] = [
+            // defaultdict(int, {"a": 1})
+            (
+                b"\x80\x02ccollections\ndefaultdict\nq\x00c__builtin__\nlong\nq\x01\x85q\x02Rq\x03X\x01\x00\x00\x00aq\x04K\x01s.",
+                pyobj!(d = {s = "a" => i = 1}),
+            ),
+            // OrderedDict({"b": 2})
+            (
+                b"\x80\x02ccollections\nOrderedDict\nq\x00)Rq\x01X\x01\x00\x00\x00bq\x02K\x02s.",
+                pyobj!(d = {s = "b" => i = 2}),
+            ),
+            // Counter({"c": 3})
+            (
+                b"\x80\x02ccollections\nCounter\nq\x00}q\x01X\x01\x00\x00\x00cq\x02K\x03s\x85q\x03Rq\x04.",
+                pyobj!(d = {s = "c" => i = 3}),
+            ),
+            // Python 2 OrderedDict([[1, 2], [3, 4]])
+            (
+                b"\x80\x02ccollections\nOrderedDict\nq\x00]q\x01(]q\x02(K\x01K\x02e]q\x03(K\x03K\x04ee\x85q\x04Rq\x05.",
+                pyobj!(d = {i = 1 => i = 2, i = 3 => i = 4}),
+            ),
+        ];
+        for (data, expected) in cases {
+            assert_eq!(value_from_slice(data, DeOptions::new()).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn dict_updates_keep_the_original_key() {
         let mut dict: crate::Dict = (0..20).map(|i| (HashableValue::I64(i), Value::I64(i))).collect();
         // One entry takes the insert path; this batch is large enough to merge.

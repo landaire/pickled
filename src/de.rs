@@ -66,6 +66,7 @@ enum Global {
     Bytearray,     // builtins/__builtin__.bytearray
     List,          // builtins/__builtin__.list
     Int,           // builtins/__builtin__.int
+    DictLike,      // collections.defaultdict/OrderedDict/Counter, decoded as dicts
     Encode,        // _codecs.encode
     Reconstructor, // copy_reg._reconstructor
     // anything else (may be a classobj that is later discarded). Boxed to keep
@@ -1579,6 +1580,9 @@ impl<R: Read> Deserializer<R> {
                 Item::Global(Global::Bytearray)
             }
             (b"__builtin__", b"int") | (b"builtins", b"int") => Item::Global(Global::Int),
+            (b"collections", b"defaultdict")
+            | (b"collections", b"OrderedDict")
+            | (b"collections", b"Counter") => Item::Global(Global::DictLike),
             (b"copy_reg", b"_reconstructor") | (b"copyreg", b"_reconstructor") => {
                 Item::Global(Global::Reconstructor)
             }
@@ -1656,6 +1660,40 @@ impl<R: Read> Deserializer<R> {
                 }
                 _ => self.error(ErrorCode::InvalidValue("int() arg".into())),
             },
+            Global::DictLike => {
+                // defaultdict(factory) and OrderedDict() carry no entries; their
+                // items follow as SETITEMS. Counter(mapping) carries a dict, and
+                // Python 2's OrderedDict([[k, v], ...]) a list of pairs.
+                let first = argtuple.into_iter().next().map(Item::into_value_lossy);
+                let (dict, dropped) = match first {
+                    Some(V::Dict(dict)) => (dict.inner().clone(), Vec::new()),
+                    Some(V::List(pairs)) => {
+                        let mut items = Vec::with_capacity(pairs.inner().len() * 2);
+                        for pair in pairs.inner().iter() {
+                            match pair {
+                                V::List(p) if p.inner().len() == 2 => {
+                                    items.extend(p.inner().iter().cloned());
+                                }
+                                V::Tuple(p) if p.inner().len() == 2 => {
+                                    items.extend(p.inner().iter().cloned());
+                                }
+                                _ => {
+                                    return self.error(ErrorCode::InvalidValue(
+                                        "mapping item is not a pair".into(),
+                                    ));
+                                }
+                            }
+                        }
+                        let (pairs, dropped) = self.pairs_from_flat(items)?;
+                        (Dict::from_iter(pairs), dropped)
+                    }
+                    _ => (Dict::new(), Vec::new()),
+                };
+                let dict = V::Dict(Shared::new(dict));
+                self.record_dropped(&dict, dropped);
+                self.push_val(dict);
+                Ok(())
+            }
             Global::Encode => {
                 // Byte object encoded as _codecs.encode(x, 'latin1')
                 match argtuple.pop().map(Item::into_value_lossy) {
