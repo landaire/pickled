@@ -1385,6 +1385,12 @@ mod value_tests {
     }
 
     #[test]
+    fn display_shows_string_and_bytes_contents() {
+        let value = pyobj!(l = [s = "a", bb = b"b"]);
+        assert_eq!(value.to_string(), r#"["a", b[98]]"#);
+    }
+
+    #[test]
     fn serde_frozenset_key_stays_hashable() {
         // serde has no set type, so a frozenset key comes back as a tuple.
         let value = pyobj!(d = {fs = (i = 1) => i = 2});

@@ -797,8 +797,8 @@ impl fmt::Display for Value {
             Value::I64(i) => write!(f, "{i}"),
             Value::Int(ref i) => write!(f, "{i}"),
             Value::F64(v) => write!(f, "{v}"),
-            Value::Bytes(ref b) => write!(f, "b{b:?}"),
-            Value::String(ref s) => write!(f, "{s:?}"),
+            Value::Bytes(ref b) => write!(f, "b{:?}", b.inner()),
+            Value::String(ref s) => write!(f, "{:?}", s.inner()),
             Value::List(ref v) => {
                 let v = v.inner();
                 write_elements(f, v.iter(), "[", "]", v.len(), false)
