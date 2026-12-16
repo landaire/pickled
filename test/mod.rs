@@ -324,7 +324,7 @@ mod value_tests {
     use num_bigint::BigInt;
     use quickcheck::Gen;
     use quickcheck::QuickCheck;
-    use rand::RngCore;
+    use rand::Rng;
     use rand::rng;
     use std::collections::BTreeSet;
     use std::fs::File;
@@ -627,7 +627,7 @@ mod value_tests {
             quickcheck::TestResult::from_bool(original == tripped)
         }
         QuickCheck::new()
-            .r#gen(Gen::new(10))
+            .rng(Gen::new(10))
             .tests(5000)
             .quickcheck(roundtrip as fn(_) -> quickcheck::TestResult);
     }

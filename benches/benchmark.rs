@@ -3,44 +3,15 @@
 use byteorder::LittleEndian;
 use byteorder::WriteBytesExt;
 use criterion::Criterion;
-use criterion::black_box;
 use criterion::criterion_group;
 use criterion::criterion_main;
-use pickled;
 use pickled::*;
-use std::collections::BTreeMap;
+use std::hint::black_box;
 use std::io::Read;
 
-// TODO: These macros are redefined from tests
 macro_rules! pyobj {
-    (n=None)     => { Value::None };
-    (b=True)     => { Value::Bool(true) };
-    (b=False)    => { Value::Bool(false) };
     (i=$i:expr)  => { Value::I64($i) };
-    (ii=$i:expr) => { Value::Int($i.clone()) };
-    (f=$f:expr)  => { Value::F64($f) };
-    (bb=$b:expr) => { Value::Bytes($b.to_vec()) };
-    (s=$s:expr)  => { Value::String($s.into()) };
-    (t=($($m:ident=$v:tt),*))  => { Value::Tuple(vec![$(pyobj!($m=$v)),*]) };
-    (l=[$($m:ident=$v:tt),*])  => { Value::List(vec![$(pyobj!($m=$v)),*]) };
-    (ss=($($m:ident=$v:tt),*)) => { Value::Set(BTreeSet::from_iter(vec![$(hpyobj!($m=$v)),*])) };
-    (fs=($($m:ident=$v:tt),*)) => { Value::FrozenSet(BTreeSet::from_iter(vec![$(hpyobj!($m=$v)),*])) };
-    (d={$($km:ident=$kv:tt => $vm:ident=$vv:tt),*}) => {
-        Value::Dict(BTreeMap::from_iter(vec![$((hpyobj!($km=$kv),
-                                                pyobj!($vm=$vv))),*])) };
-}
-
-macro_rules! hpyobj {
-    (n=None)     => { HashableValue::None };
-    (b=True)     => { HashableValue::Bool(true) };
-    (b=False)    => { HashableValue::Bool(false) };
-    (i=$i:expr)  => { HashableValue::I64($i) };
-    (ii=$i:expr) => { HashableValue::Int($i.clone()) };
-    (f=$f:expr)  => { HashableValue::F64($f) };
-    (bb=$b:expr) => { HashableValue::Bytes($b.to_vec()) };
-    (s=$s:expr)  => { HashableValue::String($s.into()) };
-    (t=($($m:ident=$v:tt),*))  => { HashableValue::Tuple(vec![$(hpyobj!($m=$v)),*]) };
-    (fs=($($m:ident=$v:tt),*)) => { HashableValue::FrozenSet(BTreeSet::from_iter(vec![$(hpyobj!($m=$v)),*])) };
+    (l=[$($m:ident=$v:tt),*])  => { Value::List(vec![$(pyobj!($m=$v)),*].into()) };
 }
 
 fn unpickle_list(c: &mut Criterion) {
@@ -134,7 +105,7 @@ fn unpickle_simple_tuple(c: &mut Criterion) {
     for i in 0..1000 {
         list.push(pyobj!(i = i));
     }
-    let tuple = Value::Tuple(list);
+    let tuple = Value::Tuple(list.into());
     let buffer = value_to_vec(&tuple, Default::default()).unwrap();
 
     c.bench_function("unpickle_simple_tuple", |b| {
@@ -147,18 +118,17 @@ fn pickle_list(c: &mut Criterion) {
     for i in 0..1000 {
         list.push(pyobj!(l = [i = i]));
     }
-    let list = Value::List(list);
+    let list = Value::List(list.into());
     c.bench_function("pickle_list", |b| {
         b.iter(|| value_to_vec(&list, Default::default()).unwrap());
     });
 }
 
 fn pickle_dict(c: &mut Criterion) {
-    let mut dict = BTreeMap::new();
-    for i in 0..1000 {
-        dict.insert(hpyobj!(i = i), pyobj!(l = [i = i]));
-    }
-    let dict = Value::Dict(dict);
+    let dict: Dict = (0..1000)
+        .map(|i| (HashableValue::I64(i), pyobj!(l = [i = i])))
+        .collect();
+    let dict = Value::Dict(dict.into());
 
     c.bench_function("pickle_dict", |b| {
         b.iter(|| value_to_vec(&dict, Default::default()).unwrap());
