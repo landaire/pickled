@@ -29,8 +29,9 @@ pub enum ErrorCode {
     InvalidStackTop(&'static str, String),
     /// Value not hashable, but used as dict key or set item
     ValueNotHashable,
-    /// Recursive structure found, which we don't support
-    Recursive,
+    /// The decoded value nests deeper than [`DeOptions::max_depth`](crate::DeOptions::max_depth),
+    /// the limit carried here
+    NestingTooDeep(usize),
     /// A "module global" reference wasn't resolved by REDUCE
     UnresolvedGlobal,
     /// A "module global" isn't supported
@@ -59,7 +60,9 @@ impl fmt::Display for ErrorCode {
                 write!(fmt, "invalid stack top, expected {what}, got {it}")
             }
             ErrorCode::ValueNotHashable => write!(fmt, "dict key or set item not hashable"),
-            ErrorCode::Recursive => write!(fmt, "recursive structure found"),
+            ErrorCode::NestingTooDeep(limit) => {
+                write!(fmt, "value nests deeper than the limit of {limit}")
+            }
             ErrorCode::UnresolvedGlobal => write!(fmt, "unresolved global reference"),
             ErrorCode::UnsupportedGlobal(ref m, ref g) => write!(
                 fmt,

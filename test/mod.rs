@@ -1469,4 +1469,675 @@ mod value_tests {
         let value = value_from_slice(data, DeOptions::new()).unwrap();
         assert_eq!(value.object_ref().expect("object").inner().class_info(), ("__main__", "C"));
     }
+
+    #[test]
+    fn dict_updates_keep_the_original_key() {
+        let mut dict: crate::Dict = (0..20).map(|i| (HashableValue::I64(i), Value::I64(i))).collect();
+        // One entry takes the insert path; this batch is large enough to merge.
+        dict.extend_sorted(vec![(HashableValue::Bool(true), Value::I64(100))]);
+        let mut batch: Vec<_> = (10..30).map(|i| (HashableValue::I64(i), Value::I64(-i))).collect();
+        batch.push((HashableValue::Bool(false), Value::I64(-100)));
+        dict.extend_sorted(batch);
+
+        assert_eq!(dict.len(), 30);
+        let keys: Vec<String> = dict.keys().take(2).map(ToString::to_string).collect();
+        assert_eq!(keys, ["0", "1"]);
+        assert_eq!(dict.get(&HashableValue::I64(0)), Some(&Value::I64(-100)));
+        assert_eq!(dict.get(&HashableValue::I64(1)), Some(&Value::I64(100)));
+        assert_eq!(dict.get(&HashableValue::I64(9)), Some(&Value::I64(9)));
+        assert_eq!(dict.get(&HashableValue::I64(29)), Some(&Value::I64(-29)));
+    }
+
+    #[derive(Clone, Debug)]
+    struct ReduceParts;
+
+    impl std::fmt::Display for ReduceParts {
+        fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "<ReduceParts>")
+        }
+    }
+
+    impl PickleObject for ReduceParts {
+        fn class_info(&self) -> (&str, &str) {
+            ("m", "ReduceParts")
+        }
+        fn __reduce__(&self) -> crate::object::ReduceResult {
+            crate::object::ReduceResult {
+                module: "m".into(),
+                class: "ReduceParts".into(),
+                args: pyobj!(t = (i = 1, s = "arg", l = [i = 2])),
+                state: Some(pyobj!(l = [t = (), d = {s = "k" => l = [n = None]}])),
+                list_items: Some(vec![pyobj!(i = 1), pyobj!(l = [i = 2, t = (i = 3)])]),
+                dict_items: Some(vec![
+                    (hpyobj!(s = "a"), pyobj!(d = {i = 1 => l = []})),
+                    (hpyobj!(t = (i = 1, fs = (i = 2))), pyobj!(n = None)),
+                ]),
+            }
+        }
+        fn eq_dyn(&self, other: &dyn PickleObject) -> bool {
+            other.as_any().downcast_ref::<Self>().is_some()
+        }
+        fn cmp_dyn(&self, other: &dyn PickleObject) -> std::cmp::Ordering {
+            self.class_info().cmp(&other.class_info())
+        }
+        fn clone_dyn(&self) -> Box<dyn PickleObject> {
+            Box::new(self.clone())
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    // Values covering every writer path: chunked lists, dicts and sets, all
+    // tuple arities, long ints and bytes, objects with every reduce part, and
+    // the decoded fixtures (DictObjects, Weak back-edges, shared refs).
+    fn writer_golden_values() -> Vec<Value> {
+        let mut values = Vec::new();
+
+        let mut fixtures: Vec<_> = std::fs::read_dir("test/data")
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "pickle"))
+            .collect();
+        fixtures.sort();
+        for path in fixtures {
+            let data = std::fs::read(&path).unwrap();
+            if let Ok(value) = value_from_slice(&data, DeOptions::new()) {
+                values.push(value);
+            }
+        }
+
+        let long_list = Value::List((0..2500).map(Value::I64).collect::<Vec<_>>().into());
+        let long_dict = Value::Dict(
+            crate::value::Dict::from_iter(
+                (0..2500).map(|i| (HashableValue::I64(i), pyobj!(l = [i = i, t = (i = i)]))),
+            )
+            .into(),
+        );
+        let long_set = Value::Set(BTreeSet::from_iter((0..2500).map(HashableValue::I64)).into());
+        let long_frozenset = Value::FrozenSet(
+            BTreeSet::from_iter(
+                (0..1200).map(|i| HashableValue::Tuple(vec![HashableValue::I64(i)].into())),
+            )
+            .into(),
+        );
+        let tuples = Value::List(
+            (0..6)
+                .map(|len| {
+                    let items = (0..len).map(|i| pyobj!(l = [i = i])).collect::<Vec<_>>();
+                    Value::Tuple(items.into())
+                })
+                .collect::<Vec<_>>()
+                .into(),
+        );
+        let hashable_tuples = Value::FrozenSet(
+            BTreeSet::from_iter((0..6).map(|len| {
+                let items = (0..len)
+                    .map(|i| hpyobj!(fs = (i = i, t = (s = "x"))))
+                    .collect::<Vec<_>>();
+                HashableValue::Tuple(items.into())
+            }))
+            .into(),
+        );
+        let big: BigInt = BigInt::from(1) << 3000;
+        let numbers = pyobj!(l = [
+            ii = big,
+            ii = (-big.clone()),
+            ii = (BigInt::from(-128)),
+            ii = (BigInt::from(255)),
+            f = 1.5,
+            b = True
+        ]);
+        let bytes = pyobj!(l = [bb = [7u8; 300], bb = b"short", s = "text"]);
+        let mut outer = DictObject::new("m".into(), "Outer".into());
+        let mut inner = DictObject::new("m".into(), "Inner".into());
+        inner.__setstate__(pyobj!(d = {s = "x" => l = [i = 1]})).unwrap();
+        outer
+            .__setstate__(Value::Dict(
+                crate::value::Dict::from_iter([(
+                    hpyobj!(s = "inner"),
+                    Value::Object(crate::value::Shared::new(Box::new(inner))),
+                )])
+                .into(),
+            ))
+            .unwrap();
+        let objects = Value::List(
+            vec![
+                Value::Object(crate::value::Shared::new(Box::new(outer))),
+                Value::Object(crate::value::Shared::new(Box::new(ReduceParts))),
+            ]
+            .into(),
+        );
+        values.extend([
+            long_list,
+            long_dict,
+            long_set,
+            long_frozenset,
+            tuples,
+            hashable_tuples,
+            numbers,
+            bytes,
+            objects,
+        ]);
+
+        values
+    }
+
+    fn writer_golden_bytes() -> Vec<u8> {
+        let mut out = Vec::new();
+        for value in writer_golden_values() {
+            for options in [SerOptions::new(), SerOptions::new().proto_v2()] {
+                out.extend(value_to_vec(&value, options).unwrap());
+            }
+        }
+        out
+    }
+
+    // value_writer_golden.bin holds the bytes `writer_golden_bytes` must
+    // produce; regenerate it only for an intended change to the output.
+    #[test]
+    fn value_writer_output_is_stable() {
+        let expected = std::fs::read("test/data/value_writer_golden.bin").unwrap();
+        assert!(writer_golden_bytes() == expected, "value_to_vec output changed");
+    }
+
+    #[test]
+    fn nan_tuples_are_not_shared() {
+        // [(nan,), (nan,)]: two tuples that must stay unequal.
+        let data = b"\x80\x02(G\x7f\xf8\x00\x00\x00\x00\x00\x00\x85G\x7f\xf8\x00\x00\x00\x00\x00\x00\x85l.";
+        let value = value_from_slice(data, DeOptions::new()).unwrap();
+        let list = value.list_ref().expect("list").inner();
+        let (Value::Tuple(a), Value::Tuple(b)) = (&list[0], &list[1]) else {
+            panic!("expected two tuples: {value:?}");
+        };
+        assert!(!a.ptr_eq(b));
+        assert!(list[0] != list[1]);
+    }
+
+    #[test]
+    fn formatting_a_mutably_borrowed_container_does_not_panic() {
+        let inner = crate::value::Shared::new(vec![Value::I64(1)]);
+        let value = Value::List(crate::value::Shared::new(vec![Value::List(inner.clone())]));
+        let _guard = inner.inner_mut();
+        assert_eq!(format!("{value:?}"), "List([<borrowed>])");
+        assert_eq!(value.to_string(), "[<borrowed>]");
+    }
+}
+
+mod heap {
+    //! Per-thread heap accounting, so a test can bound the memory its own work
+    //! uses while other tests run in parallel.
+
+    use std::alloc::GlobalAlloc;
+    use std::alloc::Layout;
+    use std::alloc::System;
+    use std::cell::Cell;
+
+    thread_local! {
+        static CURRENT: Cell<isize> = const { Cell::new(0) };
+        static PEAK: Cell<isize> = const { Cell::new(0) };
+    }
+
+    struct CountingAlloc;
+
+    #[global_allocator]
+    static ALLOC: CountingAlloc = CountingAlloc;
+
+    fn record(delta: isize) {
+        // Fails only while the thread is being torn down.
+        let _ = CURRENT.try_with(|current| {
+            let now = current.get() + delta;
+            current.set(now);
+            let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now)));
+        });
+    }
+
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let ptr = unsafe { System.alloc(layout) };
+            if !ptr.is_null() {
+                record(layout.size() as isize);
+            }
+            ptr
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let ptr = unsafe { System.alloc_zeroed(layout) };
+            if !ptr.is_null() {
+                record(layout.size() as isize);
+            }
+            ptr
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) };
+            record(-(layout.size() as isize));
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let new = unsafe { System.realloc(ptr, layout, new_size) };
+            if !new.is_null() {
+                record(new_size as isize - layout.size() as isize);
+            }
+            new
+        }
+    }
+
+    /// Run `f`, returning its result and the peak heap growth on this thread
+    /// while it ran.
+    pub fn peak_during<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let base = CURRENT.with(Cell::get);
+        PEAK.with(|peak| peak.set(base));
+        let result = f();
+        let peak = PEAK.with(Cell::get) - base;
+
+        (result, peak.max(0) as usize)
+    }
+}
+
+// Deep values run on the default 2 MiB test thread stack, so any recursion
+// proportional to depth overflows it.
+mod deep_tests {
+    use super::heap::peak_during;
+    use crate::DeOptions;
+    use crate::SerOptions;
+    use crate::error::Error;
+    use crate::error::ErrorCode;
+    use crate::from_slice;
+    use crate::value_from_slice;
+    use crate::value_to_vec;
+    use crate::Value;
+    use crate::object::ObjectConstructionInfo;
+    use crate::object::PickleObject;
+    use crate::object::ReduceResult;
+    use crate::value::Shared;
+    use crate::value::SharedFrozen;
+    use serde::de::IgnoredAny;
+    use std::cell::Cell;
+    use std::cell::RefCell;
+    use std::fmt;
+    use std::rc::Rc;
+    use std::rc::Weak;
+
+    const DEEP: usize = 1_000_000;
+    const DEEP_HASHABLE: usize = 100_000;
+    const MIB: usize = 1 << 20;
+
+    /// Decode, compare, format, search, write, re-read and drop a deep value.
+    fn exercise(data: &[u8]) {
+        let value = value_from_slice(data, DeOptions::new()).unwrap();
+        let copy = value_from_slice(data, DeOptions::new()).unwrap();
+        assert!(value == value.clone());
+        assert!(value == copy);
+        drop(copy);
+
+        assert!(!value.to_string().is_empty());
+        assert!(!format!("{value:?}").is_empty());
+        assert!(!value.contains_nan());
+
+        let written = value_to_vec(&value, SerOptions::new()).unwrap();
+        let reread = value_from_slice(&written, DeOptions::new()).unwrap();
+        assert!(reread == value);
+    }
+
+    /// `n` objects of class `__main__.C`, each holding the next as state
+    /// entry `0`, left on the stack.
+    fn object_chain(n: usize) -> Vec<u8> {
+        [
+            b"c__main__\nC\nq\x00)\x81".as_slice(),
+            &b"K\x00h\x00)\x81".repeat(n - 1),
+            &b"s".repeat(n - 1),
+        ]
+        .concat()
+    }
+
+    /// `n` nested frozensets, left on the stack.
+    fn frozenset_chain(n: usize) -> Vec<u8> {
+        [b"(".repeat(n), b"\x91".repeat(n)].concat()
+    }
+
+    /// `n` nested 1-tuples around an empty tuple, left on the stack.
+    fn tuple_chain(n: usize) -> Vec<u8> {
+        [b")".as_slice(), &b"\x85".repeat(n)].concat()
+    }
+
+    #[test]
+    fn deep_lists() {
+        let data = [b"\x80\x02".as_slice(), &b"]".repeat(DEEP), &b"a".repeat(DEEP - 1), b"."].concat();
+        exercise(&data);
+
+        let value = value_from_slice(&data, DeOptions::new()).unwrap();
+        let innermost_differs = [
+            b"\x80\x02".as_slice(),
+            &b"]".repeat(DEEP),
+            b"K\x01a",
+            &b"a".repeat(DEEP - 1),
+            b".",
+        ]
+        .concat();
+        assert!(value != value_from_slice(&innermost_differs, DeOptions::new()).unwrap());
+    }
+
+    #[test]
+    fn deep_dicts() {
+        let data = [
+            b"\x80\x02}".as_slice(),
+            &b"K\x00}".repeat(DEEP - 1),
+            &b"s".repeat(DEEP - 1),
+            b".",
+        ]
+        .concat();
+        exercise(&data);
+    }
+
+    // Sets hold only hashable values, so they nest only through frozensets
+    // and tuples (see `deep_frozensets`); here every level of a deep list
+    // holds a set.
+    #[test]
+    fn deep_lists_holding_sets() {
+        let data = [
+            b"\x80\x04".as_slice(),
+            &b"](\x8f".repeat(DEEP),
+            &b"e".repeat(DEEP),
+            b".",
+        ]
+        .concat();
+        exercise(&data);
+    }
+
+    #[test]
+    fn deep_dict_objects() {
+        let data = [b"\x80\x02".as_slice(), &object_chain(DEEP), b"."].concat();
+        exercise(&data);
+    }
+
+    #[test]
+    fn deep_dict_object_as_key() {
+        let data = [b"\x80\x02}".as_slice(), &object_chain(DEEP_HASHABLE), b"K\x01s."].concat();
+        exercise(&data);
+    }
+
+    #[test]
+    fn deep_tuples() {
+        let data = [b"\x80\x02".as_slice(), &tuple_chain(DEEP_HASHABLE), b"."].concat();
+        exercise(&data);
+
+        let key = [b"\x80\x02}".as_slice(), &tuple_chain(DEEP_HASHABLE), b"K\x01s."].concat();
+        exercise(&key);
+    }
+
+    #[test]
+    fn deep_tuples_decode_in_linear_memory() {
+        let data = [b"\x80\x02".as_slice(), &tuple_chain(DEEP_HASHABLE), b"."].concat();
+        let (value, peak) = peak_during(|| value_from_slice(&data, DeOptions::new()));
+        value.unwrap();
+        assert!(peak < 64 * MIB, "peak heap {peak} bytes");
+    }
+
+    #[test]
+    fn deep_frozensets() {
+        let data = [b"\x80\x04".as_slice(), &frozenset_chain(DEEP_HASHABLE), b"."].concat();
+        exercise(&data);
+
+        let in_set = [
+            b"\x80\x04\x8f(".as_slice(),
+            &frozenset_chain(DEEP_HASHABLE),
+            b"\x90.",
+        ]
+        .concat();
+        exercise(&in_set);
+    }
+
+    #[test]
+    fn deep_marks_decode_in_linear_memory() {
+        // Every TUPLE closes one MARK, building nested tuples.
+        let n = 100_000;
+        let data = [b"\x80\x02".as_slice(), &b"(".repeat(n), &b"t".repeat(n), b"."].concat();
+        let (value, peak) = peak_during(|| value_from_slice(&data, DeOptions::new()));
+        value.unwrap();
+        assert!(peak < 64 * MIB, "peak heap {peak} bytes");
+    }
+
+    #[test]
+    fn deeply_nested_global_tuples() {
+        let data = [b"\x80\x02cmymod\nMyClass\n".as_slice(), &b"\x85".repeat(DEEP_HASHABLE), b"."].concat();
+        assert!(matches!(
+            value_from_slice(&data, DeOptions::new()),
+            Err(Error::Syntax(ErrorCode::UnresolvedGlobal))
+        ));
+        let value = value_from_slice(&data, DeOptions::new().replace_unresolved_globals()).unwrap();
+        assert!(value.is_tuple());
+    }
+
+    #[test]
+    fn shared_subtrees_are_walked_once() {
+        // A dict keyed by t64, where t0 = () and t(i+1) = (ti, ti): 2^64 paths
+        // through 65 tuples.
+        let data = [
+            b"\x80\x02})".as_slice(),
+            &b"2\x86".repeat(64),
+            b"K\x01s.",
+        ]
+        .concat();
+        let value = value_from_slice(&data, DeOptions::new()).unwrap();
+        assert!(!value.contains_nan());
+        assert!(value_from_slice(&data, DeOptions::new().max_depth(66)).is_ok());
+        assert!(matches!(
+            value_from_slice(&data, DeOptions::new().max_depth(65)),
+            Err(Error::Syntax(ErrorCode::NestingTooDeep(65)))
+        ));
+    }
+
+    #[test]
+    fn max_depth_accepts_the_limit_and_rejects_deeper() {
+        // (pickle, depth): [[[]]]; l = [[]] in [l, [[l]]]; {(((1,),),): [1]}.
+        let cases: [(&[u8], usize); 4] = [
+            (b"\x80\x02K\x01.", 0),
+            (b"\x80\x02]]]aa.", 3),
+            (b"\x80\x02]q\x00(]q\x01]q\x02a]q\x03]q\x04h\x01aae.", 5),
+            (b"\x80\x02}q\x00K\x01\x85q\x01\x85q\x02\x85q\x03]q\x04K\x01as.", 4),
+        ];
+        for (data, depth) in cases {
+            assert!(value_from_slice(data, DeOptions::new().max_depth(depth)).is_ok());
+            assert!(from_slice::<IgnoredAny>(data, DeOptions::new().max_depth(depth)).is_ok());
+            let Some(shallower) = depth.checked_sub(1) else {
+                continue;
+            };
+            let too_deep = |result: Result<(), Error>| {
+                matches!(result, Err(Error::Syntax(ErrorCode::NestingTooDeep(limit))) if limit == shallower)
+            };
+            assert!(too_deep(value_from_slice(data, DeOptions::new().max_depth(shallower)).map(drop)));
+            assert!(too_deep(
+                from_slice::<IgnoredAny>(data, DeOptions::new().max_depth(shallower)).map(drop)
+            ));
+        }
+    }
+
+    #[test]
+    fn max_depth_guards_typed_decoding_of_deep_input() {
+        let data = [b"\x80\x02".as_slice(), &b"]".repeat(DEEP), &b"a".repeat(DEEP - 1), b"."].concat();
+        let options = DeOptions::new().max_depth(100);
+        assert!(matches!(
+            from_slice::<serde_json::Value>(&data, options.clone()),
+            Err(Error::Syntax(ErrorCode::NestingTooDeep(100)))
+        ));
+        assert!(matches!(
+            value_from_slice(&data, options),
+            Err(Error::Syntax(ErrorCode::NestingTooDeep(100)))
+        ));
+    }
+
+    /// A custom object that keeps its BUILD state and reduces to it.
+    #[derive(Clone, Debug, Default)]
+    struct StateHolder {
+        state: Option<Value>,
+    }
+
+    impl fmt::Display for StateHolder {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "<StateHolder>")
+        }
+    }
+
+    impl PickleObject for StateHolder {
+        fn __setstate__(&mut self, state: Value) -> crate::Result<()> {
+            self.state = Some(state);
+            Ok(())
+        }
+        fn class_info(&self) -> (&str, &str) {
+            ("__main__", "S")
+        }
+        fn __reduce__(&self) -> ReduceResult {
+            ReduceResult {
+                module: "__main__".into(),
+                class: "S".into(),
+                args: Value::Tuple(Vec::new().into()),
+                state: self.state.clone(),
+                list_items: None,
+                dict_items: None,
+            }
+        }
+        fn eq_dyn(&self, other: &dyn PickleObject) -> bool {
+            other
+                .as_any()
+                .downcast_ref::<Self>()
+                .is_some_and(|other| self.state == other.state)
+        }
+        fn cmp_dyn(&self, other: &dyn PickleObject) -> std::cmp::Ordering {
+            self.class_info().cmp(&other.class_info())
+        }
+        fn clone_dyn(&self) -> Box<dyn PickleObject> {
+            Box::new(self.clone())
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    fn state_holders() -> DeOptions {
+        DeOptions::new().object_factory(Rc::new(|info: ObjectConstructionInfo| {
+            (info.class == "S").then(|| Box::new(StateHolder::default()) as Box<dyn PickleObject>)
+        }))
+    }
+
+    /// `n` `StateHolder`s, each with the next as its state.
+    fn state_holder_chain(n: usize) -> Vec<u8> {
+        [
+            b"\x80\x02c__main__\nS\nq\x00)\x81".as_slice(),
+            &b"h\x00)\x81".repeat(n - 1),
+            &b"b".repeat(n - 1),
+            b".",
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn custom_objects_count_one_level_above_their_state() {
+        let cases = [
+            (b"\x80\x02c__main__\nS\n)\x81K\x01b.".to_vec(), 1),
+            (state_holder_chain(10), 10),
+        ];
+        for (data, depth) in cases {
+            let at_limit = state_holders().max_depth(depth);
+            assert!(value_from_slice(&data, at_limit.clone()).is_ok());
+            assert!(from_slice::<IgnoredAny>(&data, at_limit).is_ok());
+
+            let below = state_holders().max_depth(depth - 1);
+            let too_deep = |result: Result<(), Error>| {
+                matches!(result, Err(Error::Syntax(ErrorCode::NestingTooDeep(limit))) if limit == depth - 1)
+            };
+            assert!(too_deep(value_from_slice(&data, below.clone()).map(drop)));
+            assert!(too_deep(from_slice::<IgnoredAny>(&data, below).map(drop)));
+        }
+
+        let long = state_holder_chain(1000);
+        assert!(matches!(
+            from_slice::<IgnoredAny>(&long, state_holders().max_depth(100)),
+            Err(Error::Syntax(ErrorCode::NestingTooDeep(100)))
+        ));
+    }
+
+    #[test]
+    fn deep_values_drop_while_every_level_has_a_weak() {
+        let mut tuple_weaks = Vec::with_capacity(DEEP);
+        let mut tuples = Value::Tuple(SharedFrozen::new(Vec::new()));
+        let mut list_weaks = Vec::with_capacity(DEEP);
+        let mut lists = Value::List(Shared::new(Vec::new()));
+        for _ in 0..DEEP {
+            if let (Value::Tuple(t), Value::List(l)) = (&tuples, &lists) {
+                tuple_weaks.push(Rc::downgrade(t.rc_ref()));
+                list_weaks.push(l.downgrade());
+            }
+            tuples = Value::Tuple(SharedFrozen::new(vec![tuples]));
+            lists = Value::List(Shared::new(vec![lists]));
+        }
+
+        drop(tuples);
+        drop(lists);
+        assert!(tuple_weaks.iter().all(|weak| weak.upgrade().is_none()));
+        assert!(list_weaks.iter().all(|weak| weak.upgrade().is_none()));
+    }
+
+    /// Records, when dropped, whether a `Weak` to a container still upgrades.
+    #[derive(Clone, Debug)]
+    struct UpgradeProbe {
+        target: Weak<RefCell<Vec<Value>>>,
+        upgraded: Rc<Cell<Option<bool>>>,
+    }
+
+    impl Drop for UpgradeProbe {
+        fn drop(&mut self) {
+            self.upgraded.set(Some(self.target.upgrade().is_some()));
+        }
+    }
+
+    impl fmt::Display for UpgradeProbe {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "<UpgradeProbe>")
+        }
+    }
+
+    impl PickleObject for UpgradeProbe {
+        fn class_info(&self) -> (&str, &str) {
+            ("__main__", "UpgradeProbe")
+        }
+        fn __reduce__(&self) -> ReduceResult {
+            ReduceResult {
+                module: "__main__".into(),
+                class: "UpgradeProbe".into(),
+                args: Value::Tuple(Vec::new().into()),
+                state: None,
+                list_items: None,
+                dict_items: None,
+            }
+        }
+        fn eq_dyn(&self, _other: &dyn PickleObject) -> bool {
+            false
+        }
+        fn cmp_dyn(&self, other: &dyn PickleObject) -> std::cmp::Ordering {
+            self.class_info().cmp(&other.class_info())
+        }
+        fn clone_dyn(&self) -> Box<dyn PickleObject> {
+            Box::new(self.clone())
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn dropped_container_cannot_be_upgraded_by_a_nested_destructor() {
+        // [[probe]], where the probe holds a Weak to the outer list.
+        let upgraded = Rc::new(Cell::new(None));
+        let outer = Shared::new(Vec::new());
+        let probe = UpgradeProbe {
+            target: outer.downgrade(),
+            upgraded: Rc::clone(&upgraded),
+        };
+        let inner = Value::List(Shared::new(vec![Value::Object(Shared::new(Box::new(probe)))]));
+        outer.inner_mut().push(inner);
+
+        drop(Value::List(outer));
+        assert_eq!(upgraded.get(), Some(false));
+    }
 }

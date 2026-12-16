@@ -16,16 +16,25 @@ use std::cell::RefCell;
 use std::cell::RefMut;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::collections::btree_set;
 use std::fmt;
+use std::mem;
+use std::mem::ManuallyDrop;
 use std::rc::Rc;
+use std::slice;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering as AtomicOrdering;
 
 pub use crate::value_impls::from_value;
 pub use crate::value_impls::to_value;
 
+use self::sealed::Garbage;
+use self::sealed::Payload;
 use crate::error::Error;
 use crate::error::ErrorCode;
+use crate::object::DictObject;
 use crate::object::PickleObject;
 
 static NEXT_SHARED_ID: AtomicU64 = AtomicU64::new(0);
@@ -34,17 +43,154 @@ fn next_id() -> u64 {
     NEXT_SHARED_ID.fetch_add(1, AtomicOrdering::Relaxed)
 }
 
-pub struct Shared<T>(Rc<RefCell<T>>, u64);
+mod sealed {
+    use std::collections::btree_set;
+    use std::vec;
 
-impl<T> Clone for Shared<T> {
-    fn clone(&self) -> Self {
-        Shared(Rc::clone(&self.0), self.1)
+    use crate::value::HashableValue;
+    use crate::value::Value;
+
+    /// Lets the drop of `Shared`/`SharedFrozen` free nested values with a loop.
+    pub trait Payload {
+        /// Payloads that cannot hold values skip the drop walk.
+        const NESTS: bool = true;
+
+        /// Move the nested values out onto `garbage`.
+        fn take_children(&mut self, garbage: &mut Vec<Garbage>);
+    }
+
+    /// Values moved out of dropped payloads, not yet dropped themselves.
+    pub enum Garbage {
+        Values(vec::IntoIter<Value>),
+        Hashables(vec::IntoIter<HashableValue>),
+        Set(btree_set::IntoIter<HashableValue>),
+        Entries(vec::IntoIter<(HashableValue, Value)>),
     }
 }
 
-impl<T> Shared<T> {
+/// A payload type that [`Shared`] and [`SharedFrozen`] can hold.
+///
+/// Sealed. It is implemented for the payloads of [`Value`] and
+/// [`HashableValue`]: `Vec<u8>`, `String`, `Vec<Value>`, `Vec<HashableValue>`,
+/// `BTreeSet<HashableValue>`, [`Dict`] and `Box<dyn PickleObject>`. Dropping
+/// the last reference to a payload frees the values nested in it with a loop
+/// instead of recursion, so values of any depth drop without overflowing the
+/// stack.
+pub trait SharedPayload: Payload {}
+
+impl Payload for Vec<u8> {
+    const NESTS: bool = false;
+
+    fn take_children(&mut self, _garbage: &mut Vec<Garbage>) {}
+}
+
+impl SharedPayload for Vec<u8> {}
+
+impl Payload for String {
+    const NESTS: bool = false;
+
+    fn take_children(&mut self, _garbage: &mut Vec<Garbage>) {}
+}
+
+impl SharedPayload for String {}
+
+impl Payload for Vec<Value> {
+    fn take_children(&mut self, garbage: &mut Vec<Garbage>) {
+        if !self.is_empty() {
+            garbage.push(Garbage::Values(mem::take(self).into_iter()));
+        }
+    }
+}
+
+impl SharedPayload for Vec<Value> {}
+
+impl Payload for Vec<HashableValue> {
+    fn take_children(&mut self, garbage: &mut Vec<Garbage>) {
+        if !self.is_empty() {
+            garbage.push(Garbage::Hashables(mem::take(self).into_iter()));
+        }
+    }
+}
+
+impl SharedPayload for Vec<HashableValue> {}
+
+impl Payload for BTreeSet<HashableValue> {
+    fn take_children(&mut self, garbage: &mut Vec<Garbage>) {
+        if !self.is_empty() {
+            garbage.push(Garbage::Set(mem::take(self).into_iter()));
+        }
+    }
+}
+
+impl SharedPayload for BTreeSet<HashableValue> {}
+
+impl Payload for Dict {
+    fn take_children(&mut self, garbage: &mut Vec<Garbage>) {
+        if !self.entries.is_empty() {
+            garbage.push(Garbage::Entries(mem::take(&mut self.entries).into_iter()));
+        }
+    }
+}
+
+impl SharedPayload for Dict {}
+
+impl Payload for Box<dyn PickleObject> {
+    fn take_children(&mut self, garbage: &mut Vec<Garbage>) {
+        // Custom objects drop their own state.
+        let Some(object) = self
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<DictObject>())
+        else {
+            return;
+        };
+
+        object.state_mut().take_children(garbage);
+    }
+}
+
+impl SharedPayload for Box<dyn PickleObject> {}
+
+pub struct Shared<T>(ManuallyDrop<Rc<RefCell<T>>>, u64)
+where
+    T: SharedPayload;
+
+impl<T> Clone for Shared<T>
+where
+    T: SharedPayload,
+{
+    fn clone(&self) -> Self {
+        Shared::from_rc(Rc::clone(&self.0), self.1)
+    }
+}
+
+impl<T> Drop for Shared<T>
+where
+    T: SharedPayload,
+{
+    fn drop(&mut self) {
+        // SAFETY: `drop` runs once and nothing reads `self.0` afterwards.
+        let rc = unsafe { ManuallyDrop::take(&mut self.0) };
+        if !T::NESTS {
+            return;
+        }
+
+        // `into_inner` frees the value before its children drop, so a `Weak`
+        // can no longer reach the emptied container while they do.
+        let Some(cell) = Rc::into_inner(rc) else {
+            return;
+        };
+        let mut garbage = Vec::new();
+        cell.into_inner().take_children(&mut garbage);
+        free(garbage);
+    }
+}
+
+impl<T> Shared<T>
+where
+    T: SharedPayload,
+{
     pub fn new(value: T) -> Self {
-        Shared(Rc::new(RefCell::new(value)), next_id())
+        Shared::from_rc(Rc::new(RefCell::new(value)), next_id())
     }
 
     pub fn inner<'a>(&'a self) -> Ref<'a, T> {
@@ -69,6 +215,16 @@ impl<T> Shared<T> {
         self.0.as_ptr()
     }
 
+    /// Identity of the allocation, matching [`WeakValue::as_ptr`].
+    pub(crate) fn addr(&self) -> *const () {
+        Rc::as_ptr(&self.0) as *const ()
+    }
+
+    /// Whether the payload is mutably borrowed, so `inner` would panic.
+    pub(crate) fn is_borrowed_mut(&self) -> bool {
+        self.0.try_borrow().is_err()
+    }
+
     /// Downgrade to a non-owning `Weak` handle (used to break reference cycles).
     pub fn downgrade(&self) -> std::rc::Weak<RefCell<T>> {
         Rc::downgrade(&self.0)
@@ -76,11 +232,29 @@ impl<T> Shared<T> {
 
     /// Rebuild a `Shared` from a strong `Rc` and a stable id.
     pub(crate) fn from_rc(rc: Rc<RefCell<T>>, id: u64) -> Self {
-        Shared(rc, id)
+        Shared(ManuallyDrop::new(rc), id)
+    }
+
+    fn into_rc(self) -> Rc<RefCell<T>> {
+        let mut this = ManuallyDrop::new(self);
+        // SAFETY: `this` is never used or dropped again, so the `Rc` is
+        // taken exactly once.
+        unsafe { ManuallyDrop::take(&mut this.0) }
+    }
+
+    /// Move the payload's nested values to `garbage` if this is the last
+    /// strong reference, after freeing the payload's allocation.
+    fn dismantle(self, garbage: &mut Vec<Garbage>) {
+        if let Some(cell) = Rc::into_inner(self.into_rc()) {
+            cell.into_inner().take_children(garbage);
+        }
     }
 }
 
-impl<T: fmt::Debug> fmt::Debug for Shared<T> {
+impl<T> fmt::Debug for Shared<T>
+where
+    T: SharedPayload + fmt::Debug,
+{
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Shared(")?;
         self.0.fmt(f)?;
@@ -88,7 +262,10 @@ impl<T: fmt::Debug> fmt::Debug for Shared<T> {
     }
 }
 
-impl<T> From<T> for Shared<T> {
+impl<T> From<T> for Shared<T>
+where
+    T: SharedPayload,
+{
     fn from(value: T) -> Self {
         Shared::new(value)
     }
@@ -96,7 +273,7 @@ impl<T> From<T> for Shared<T> {
 
 impl<T> From<SharedFrozen<T>> for Shared<T>
 where
-    T: Clone,
+    T: SharedPayload + Clone + Default,
 {
     fn from(value: SharedFrozen<T>) -> Self {
         Shared::new(value.into_raw_or_cloned())
@@ -105,24 +282,20 @@ where
 
 impl<T> Shared<T>
 where
-    T: Clone,
+    T: SharedPayload + Clone + Default,
 {
+    /// Take the payload if this is the last strong reference, else clone it.
     pub fn into_raw_or_cloned(self) -> T {
-        if Rc::strong_count(&self.0) == 1 {
-            if let Some(inner) = Rc::into_inner(self.0) {
-                RefCell::into_inner(inner)
-            } else {
-                panic!("TOCTOU while trying to serialize Shared")
-            }
-        } else {
-            self.0.borrow().clone()
+        match Rc::try_unwrap(self.into_rc()) {
+            Ok(cell) => cell.into_inner(),
+            Err(rc) => rc.borrow().clone(),
         }
     }
 }
 
 impl<T> std::cmp::PartialEq for Shared<T>
 where
-    T: std::cmp::PartialEq,
+    T: SharedPayload + std::cmp::PartialEq,
 {
     fn eq(&self, other: &Self) -> bool {
         if Rc::ptr_eq(&self.0, &other.0) {
@@ -136,11 +309,11 @@ where
     }
 }
 
-impl<T> Eq for Shared<T> where T: Eq {}
+impl<T> Eq for Shared<T> where T: SharedPayload + Eq {}
 
 impl<T> PartialOrd for Shared<T>
 where
-    T: PartialOrd,
+    T: SharedPayload + PartialOrd,
 {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         self.0.borrow().partial_cmp(&*other.0.borrow())
@@ -149,19 +322,54 @@ where
 
 impl<T> Ord for Shared<T>
 where
-    T: Ord,
+    T: SharedPayload + Ord,
 {
     fn cmp(&self, other: &Self) -> Ordering {
         self.0.borrow().cmp(&*other.0.borrow())
     }
 }
 
-#[derive(Clone)]
-pub struct SharedFrozen<T>(Rc<T>);
+pub struct SharedFrozen<T>(ManuallyDrop<Rc<T>>)
+where
+    T: SharedPayload;
 
-impl<T> SharedFrozen<T> {
+impl<T> Clone for SharedFrozen<T>
+where
+    T: SharedPayload,
+{
+    fn clone(&self) -> Self {
+        SharedFrozen(ManuallyDrop::new(Rc::clone(&self.0)))
+    }
+}
+
+impl<T> Drop for SharedFrozen<T>
+where
+    T: SharedPayload,
+{
+    fn drop(&mut self) {
+        // SAFETY: `drop` runs once and nothing reads `self.0` afterwards.
+        let rc = unsafe { ManuallyDrop::take(&mut self.0) };
+        if !T::NESTS {
+            return;
+        }
+
+        // Succeeds for the last strong reference whatever `Weak`s exist, so
+        // those cannot force a recursive drop.
+        let Some(mut payload) = Rc::into_inner(rc) else {
+            return;
+        };
+        let mut garbage = Vec::new();
+        payload.take_children(&mut garbage);
+        free(garbage);
+    }
+}
+
+impl<T> SharedFrozen<T>
+where
+    T: SharedPayload,
+{
     pub fn new(value: T) -> Self {
-        SharedFrozen(Rc::new(value))
+        SharedFrozen(ManuallyDrop::new(Rc::new(value)))
     }
 
     pub fn inner(&self) -> &T {
@@ -177,9 +385,32 @@ impl<T> SharedFrozen<T> {
     pub fn rc_ref(&self) -> &Rc<T> {
         &self.0
     }
+
+    /// Identity of the allocation.
+    pub(crate) fn addr(&self) -> *const () {
+        Rc::as_ptr(&self.0) as *const ()
+    }
+
+    fn into_rc(self) -> Rc<T> {
+        let mut this = ManuallyDrop::new(self);
+        // SAFETY: `this` is never used or dropped again, so the `Rc` is
+        // taken exactly once.
+        unsafe { ManuallyDrop::take(&mut this.0) }
+    }
+
+    /// Move the payload's nested values to `garbage` if this is the last
+    /// strong reference, after freeing the payload's allocation.
+    fn dismantle(self, garbage: &mut Vec<Garbage>) {
+        if let Some(mut payload) = Rc::into_inner(self.into_rc()) {
+            payload.take_children(garbage);
+        }
+    }
 }
 
-impl<T: fmt::Debug> fmt::Debug for SharedFrozen<T> {
+impl<T> fmt::Debug for SharedFrozen<T>
+where
+    T: SharedPayload + fmt::Debug,
+{
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "SharedFrozen(")?;
         self.0.fmt(f)?;
@@ -187,7 +418,10 @@ impl<T: fmt::Debug> fmt::Debug for SharedFrozen<T> {
     }
 }
 
-impl<T> From<T> for SharedFrozen<T> {
+impl<T> From<T> for SharedFrozen<T>
+where
+    T: SharedPayload,
+{
     fn from(value: T) -> Self {
         SharedFrozen::new(value)
     }
@@ -195,7 +429,7 @@ impl<T> From<T> for SharedFrozen<T> {
 
 impl<T> From<Shared<T>> for SharedFrozen<T>
 where
-    T: Clone,
+    T: SharedPayload + Clone + Default,
 {
     fn from(value: Shared<T>) -> Self {
         SharedFrozen::new(value.into_raw_or_cloned())
@@ -204,24 +438,20 @@ where
 
 impl<T> SharedFrozen<T>
 where
-    T: Clone,
+    T: SharedPayload + Clone + Default,
 {
+    /// Take the payload if this is the last strong reference, else clone it.
     pub fn into_raw_or_cloned(self) -> T {
-        if Rc::strong_count(&self.0) == 1 {
-            if let Some(inner) = Rc::into_inner(self.0) {
-                inner
-            } else {
-                panic!("TOCTOU while trying to serialize Shared")
-            }
-        } else {
-            self.inner().clone()
+        match Rc::try_unwrap(self.into_rc()) {
+            Ok(payload) => payload,
+            Err(rc) => T::clone(&rc),
         }
     }
 }
 
 impl<T> std::cmp::PartialEq for SharedFrozen<T>
 where
-    T: std::cmp::PartialEq,
+    T: SharedPayload + std::cmp::PartialEq,
 {
     fn eq(&self, other: &Self) -> bool {
         if Rc::ptr_eq(&self.0, &other.0) {
@@ -235,11 +465,11 @@ where
     }
 }
 
-impl<T> Eq for SharedFrozen<T> where T: Eq {}
+impl<T> Eq for SharedFrozen<T> where T: SharedPayload + Eq {}
 
 impl<T> PartialOrd for SharedFrozen<T>
 where
-    T: PartialOrd,
+    T: SharedPayload + PartialOrd,
 {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         self.inner().partial_cmp(other.inner())
@@ -248,7 +478,7 @@ where
 
 impl<T> Ord for SharedFrozen<T>
 where
-    T: Ord,
+    T: SharedPayload + Ord,
 {
     fn cmp(&self, other: &Self) -> Ordering {
         self.inner().cmp(other.inner())
@@ -269,7 +499,7 @@ where
 /// duplicate keys. Every constructor and mutator upholds this, so iteration
 /// yields entries in key order -- identical to the order a `BTreeMap` with the
 /// same keys would produce. `get`/`contains_key` rely on this ordering.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Dict {
     entries: Vec<(HashableValue, Value)>,
 }
@@ -334,6 +564,8 @@ impl Dict {
     /// the dict sorted with last-wins on duplicate keys. When the dict starts
     /// empty -- the common case for a freshly built pickle dict -- the batch is
     /// sorted once (`O(n log n)`) and taken directly, avoiding `O(n^2)` inserts.
+    /// As in Python, updating an existing key keeps the original key object
+    /// and replaces only the value.
     pub fn extend_sorted(&mut self, mut batch: Vec<(HashableValue, Value)>) {
         if batch.is_empty() {
             return;
@@ -349,29 +581,37 @@ impl Dict {
             self.entries = batch;
             return;
         }
-        // Merge two sorted, duplicate-free sequences in O(n + m); the batch
-        // holds the later writes, so it wins ties.
+        if batch.len() <= Self::SMALL_BATCH {
+            for (key, value) in batch {
+                self.insert(key, value);
+            }
+            return;
+        }
+        // Merge by binary search: m log n key comparisons instead of n + m,
+        // since pickles fill large dicts in many batches.
         let old = std::mem::take(&mut self.entries);
         let mut merged = Vec::with_capacity(old.len() + batch.len());
-        let mut oi = old.into_iter().peekable();
-        let mut bi = batch.into_iter().peekable();
-        loop {
-            match (oi.peek(), bi.peek()) {
-                (Some(o), Some(b)) => match o.0.cmp(&b.0) {
-                    Ordering::Less => merged.push(oi.next().unwrap()),
-                    Ordering::Greater => merged.push(bi.next().unwrap()),
-                    Ordering::Equal => {
-                        oi.next();
-                        merged.push(bi.next().unwrap());
-                    }
-                },
-                (Some(_), None) => merged.push(oi.next().unwrap()),
-                (None, Some(_)) => merged.push(bi.next().unwrap()),
-                (None, None) => break,
+        let mut rest = old.into_iter();
+        for (key, value) in batch {
+            let before = rest
+                .as_slice()
+                .partition_point(|(e, _)| e.cmp(&key) == Ordering::Less);
+            merged.extend(rest.by_ref().take(before));
+            match rest.as_slice().first() {
+                Some((e, _)) if e.cmp(&key) == Ordering::Equal => {
+                    let (e, _) = rest.next().expect("first() was Some");
+                    merged.push((e, value));
+                }
+                _ => merged.push((key, value)),
             }
         }
+        merged.extend(rest);
         self.entries = merged;
     }
+
+    /// Batches up to this size go into a dict by single inserts rather than a
+    /// rebuild of its entries.
+    const SMALL_BATCH: usize = 16;
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&HashableValue, &Value)> {
         self.entries.iter().map(|(k, v)| (k, v))
@@ -387,6 +627,13 @@ impl Dict {
 
     pub fn values_mut(&mut self) -> impl ExactSizeIterator<Item = &mut Value> {
         self.entries.iter_mut().map(|(_, v)| v)
+    }
+
+    /// Values from position `start` on. Unlike `values_mut().skip(start)`,
+    /// this does not step through the skipped entries.
+    pub(crate) fn values_mut_from(&mut self, start: usize) -> impl Iterator<Item = &mut Value> {
+        let start = start.min(self.entries.len());
+        self.entries[start..].iter_mut().map(|(_, v)| v)
     }
 
     /// The backing entries as a sorted slice.
@@ -445,6 +692,12 @@ impl Extend<(HashableValue, Value)> for Dict {
     }
 }
 
+impl fmt::Debug for Dict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
+}
+
 /// Represents all primitive builtin Python values that can be restored by
 /// unpickling.
 ///
@@ -453,7 +706,6 @@ impl Extend<(HashableValue, Value)> for Dict {
 /// all integers are long integers, so all are pickled as such.  While decoding,
 /// we simply put all integers that fit into an i64, and use `BigInt` for the
 /// rest.
-#[derive(Debug)]
 pub enum Value {
     /// None
     None,
@@ -560,30 +812,125 @@ impl Clone for Value {
 
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Value::None, Value::None) => true,
-            (Value::Bool(a), Value::Bool(b)) => a == b,
-            (Value::I64(a), Value::I64(b)) => a == b,
-            (Value::Int(a), Value::Int(b)) => a == b,
-            (Value::I64(a), Value::Int(b)) => BigInt::from(*a) == **b,
-            (Value::Int(a), Value::I64(b)) => **a == BigInt::from(*b),
-            (Value::F64(a), Value::F64(b)) => a == b,
-            (Value::Bytes(a), Value::Bytes(b)) => a == b,
-            (Value::String(a), Value::String(b)) => a == b,
-            (Value::List(a), Value::List(b)) => a == b,
-            (Value::Tuple(a), Value::Tuple(b)) => a == b,
-            (Value::Set(a), Value::Set(b)) => a == b,
-            (Value::FrozenSet(a), Value::FrozenSet(b)) => a == b,
-            (Value::Dict(a), Value::Dict(b)) => a == b,
-            (Value::Object(a), Value::Object(b)) => {
-                a.ptr_eq(b) || a.inner().eq_dyn(b.inner().as_ref())
+        let mut stack = match shallow_eq(self, other) {
+            Compare::Equal => return true,
+            Compare::Unequal => return false,
+            Compare::Descend(a, b) => vec![(a, b, 0)],
+        };
+
+        while let Some((a, b, idx)) = stack.last_mut() {
+            let step = a
+                .with_child(*idx, |a_key, a_value| {
+                    b.with_child(*idx, |b_key, b_value| {
+                        if a_key != b_key {
+                            return Compare::Unequal;
+                        }
+
+                        shallow_eq(a_value, b_value)
+                    })
+                })
+                .flatten();
+            *idx += 1;
+            match step {
+                None => {
+                    stack.pop();
+                }
+                Some(Compare::Equal) => {}
+                Some(Compare::Unequal) => return false,
+                Some(Compare::Descend(a, b)) => stack.push((a, b, 0)),
             }
-            // Back-edges are equal iff they point at the same container. Do not
-            // follow/upgrade (a cycle would recurse forever).
-            (Value::Weak(a), Value::Weak(b)) => a.as_ptr() == b.as_ptr(),
-            _ => false,
+        }
+
+        true
+    }
+}
+
+/// Result of comparing two values without looking inside containers.
+enum Compare<T> {
+    Equal,
+    Unequal,
+    // Same-kind containers of equal length, equal if their children are.
+    Descend(T, T),
+}
+
+impl<T> From<bool> for Compare<T> {
+    fn from(equal: bool) -> Self {
+        if equal {
+            Compare::Equal
+        } else {
+            Compare::Unequal
         }
     }
+}
+
+fn shallow_eq(a: &Value, b: &Value) -> Compare<Node> {
+    let equal = match (a, b) {
+        (Value::None, Value::None) => true,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::I64(a), Value::I64(b)) => a == b,
+        (Value::Int(a), Value::Int(b)) => a == b,
+        (Value::I64(a), Value::Int(b)) => BigInt::from(*a) == **b,
+        (Value::Int(a), Value::I64(b)) => **a == BigInt::from(*b),
+        (Value::F64(a), Value::F64(b)) => a == b,
+        (Value::Bytes(a), Value::Bytes(b)) => a == b,
+        (Value::String(a), Value::String(b)) => a == b,
+        (Value::Set(a), Value::Set(b)) => a == b,
+        (Value::FrozenSet(a), Value::FrozenSet(b)) => a == b,
+        (Value::List(a), Value::List(b)) => {
+            if a.ptr_eq(b) {
+                return Compare::Equal;
+            }
+            if a.inner().len() != b.inner().len() {
+                return Compare::Unequal;
+            }
+            return Compare::Descend(Node::List(a.clone()), Node::List(b.clone()));
+        }
+        (Value::Tuple(a), Value::Tuple(b)) => {
+            if a.ptr_eq(b) {
+                return Compare::Equal;
+            }
+            if a.inner().len() != b.inner().len() {
+                return Compare::Unequal;
+            }
+            return Compare::Descend(Node::Tuple(a.clone()), Node::Tuple(b.clone()));
+        }
+        (Value::Dict(a), Value::Dict(b)) => {
+            if a.ptr_eq(b) {
+                return Compare::Equal;
+            }
+            if a.inner().len() != b.inner().len() {
+                return Compare::Unequal;
+            }
+            return Compare::Descend(Node::Dict(a.clone()), Node::Dict(b.clone()));
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            if a.ptr_eq(b) {
+                return Compare::Equal;
+            }
+
+            let a_object = a.inner();
+            let b_object = b.inner();
+            let Some(a_dict) = dict_object(&**a_object) else {
+                return a_object.eq_dyn(&**b_object).into();
+            };
+            let Some(b_dict) = dict_object(&**b_object) else {
+                return Compare::Unequal;
+            };
+            if a_dict.class_info() != b_dict.class_info()
+                || a_dict.state().len() != b_dict.state().len()
+            {
+                return Compare::Unequal;
+            }
+
+            return Compare::Descend(Node::Object(a.clone()), Node::Object(b.clone()));
+        }
+        // Back-edges are equal iff they point at the same container. Do not
+        // follow/upgrade (a cycle would recurse forever).
+        (Value::Weak(a), Value::Weak(b)) => a.as_ptr() == b.as_ptr(),
+        _ => false,
+    };
+
+    equal.into()
 }
 
 variant_accessors!(Value {
@@ -610,7 +957,7 @@ variant_accessors!(Value {
 /// instead of the hash variants.  To be able to put all Value instances
 /// into these B-trees, we implement a consistent ordering between all
 /// the possible types (see below).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum HashableValue {
     /// None
     None,
@@ -644,38 +991,431 @@ variant_accessors!(HashableValue {
     unit None => none;
 });
 
-fn values_to_raw_hashable(
-    values: SharedFrozen<Vec<Value>>,
-) -> Result<SharedFrozen<Vec<RawHashableValue>>, Error> {
-    Ok(values
-        .inner()
-        .iter()
-        .cloned()
-        .map(Value::into_raw_hashable)
-        .collect::<Result<Vec<_>, _>>()?
-        .into())
+/// A container a traversal descends into. It holds its own reference, so a
+/// stack of nodes does not borrow from the tree it walks.
+#[derive(Clone)]
+pub(crate) enum Node {
+    List(Shared<Vec<Value>>),
+    Tuple(SharedFrozen<Vec<Value>>),
+    Dict(Shared<Dict>),
+    // Always a `DictObject`, whose state is walked like a dict.
+    Object(Shared<Box<dyn PickleObject>>),
 }
 
-fn values_to_hashable(
-    values: SharedFrozen<Vec<Value>>,
-) -> Result<SharedFrozen<Vec<HashableValue>>, Error> {
-    Ok(values
-        .inner()
-        .iter()
-        .cloned()
-        .map(Value::into_hashable)
-        .collect::<Result<Vec<_>, _>>()?
-        .into())
+impl Node {
+    /// The node for a list, tuple, dict or `DictObject`.
+    pub(crate) fn from_value(value: &Value) -> Option<Node> {
+        match value {
+            Value::List(s) => Some(Node::List(s.clone())),
+            Value::Tuple(s) => Some(Node::Tuple(s.clone())),
+            Value::Dict(s) => Some(Node::Dict(s.clone())),
+            Value::Object(s) if dict_object(&**s.inner()).is_some() => Some(Node::Object(s.clone())),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn addr(&self) -> *const () {
+        match self {
+            Node::List(s) => s.addr(),
+            Node::Tuple(s) => s.addr(),
+            Node::Dict(s) => s.addr(),
+            Node::Object(s) => s.addr(),
+        }
+    }
+
+    /// Call `f` with child `idx` and, in a dict or object, its key. `None`
+    /// past the last child.
+    pub(crate) fn with_child<R>(
+        &self,
+        idx: usize,
+        f: impl FnOnce(Option<&HashableValue>, &Value) -> R,
+    ) -> Option<R> {
+        match self {
+            Node::List(s) => s.inner().get(idx).map(|value| f(None, value)),
+            Node::Tuple(s) => s.inner().get(idx).map(|value| f(None, value)),
+            Node::Dict(s) => s.inner().as_slice().get(idx).map(|(key, value)| f(Some(key), value)),
+            Node::Object(s) => {
+                let object = s.inner();
+                let (key, value) = dict_object(&**object)?.state().as_slice().get(idx)?;
+
+                Some(f(Some(key), value))
+            }
+        }
+    }
 }
 
-fn hashable_to_values(values: SharedFrozen<Vec<HashableValue>>) -> SharedFrozen<Vec<Value>> {
-    values
-        .inner()
+/// The elements of a hashable tuple or frozenset.
+enum Elements<'a> {
+    Tuple(slice::Iter<'a, HashableValue>),
+    Set(btree_set::Iter<'a, HashableValue>),
+}
+
+impl<'a> Iterator for Elements<'a> {
+    type Item = &'a HashableValue;
+
+    fn next(&mut self) -> Option<&'a HashableValue> {
+        match self {
+            Elements::Tuple(it) => it.next(),
+            Elements::Set(it) => it.next(),
+        }
+    }
+}
+
+/// A value moved out of a dropped payload.
+enum Orphan {
+    Value(Value),
+    Hashable(HashableValue),
+    Entry(HashableValue, Value),
+}
+
+impl Garbage {
+    fn next(&mut self) -> Option<Orphan> {
+        match self {
+            Garbage::Values(it) => it.next().map(Orphan::Value),
+            Garbage::Hashables(it) => it.next().map(Orphan::Hashable),
+            Garbage::Set(it) => it.next().map(Orphan::Hashable),
+            Garbage::Entries(it) => it.next().map(|(key, value)| Orphan::Entry(key, value)),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Garbage::Values(it) => it.len() == 0,
+            Garbage::Hashables(it) => it.len() == 0,
+            Garbage::Set(it) => it.len() == 0,
+            Garbage::Entries(it) => it.len() == 0,
+        }
+    }
+}
+
+/// A tuple or `DictObject` being converted to a `HashableValue`.
+struct HashFrame {
+    node: Node,
+    // The node's key in its parent object's state.
+    key: Option<HashableValue>,
+    idx: usize,
+    hashed: Vec<HashableValue>,
+}
+
+impl HashFrame {
+    fn push(&mut self, key: Option<HashableValue>, hashed: HashableValue) {
+        let hashed = match key {
+            Some(key) => HashableValue::Tuple(SharedFrozen::new(vec![key, hashed])),
+            None => hashed,
+        };
+        self.hashed.push(hashed);
+    }
+
+    fn finish(self) -> HashableValue {
+        match self.node {
+            // Matches `DictObject::__hash__`: a frozenset of (key, value) tuples.
+            Node::Object(_) => {
+                HashableValue::FrozenSet(SharedFrozen::new(self.hashed.into_iter().collect()))
+            }
+            _ => HashableValue::Tuple(SharedFrozen::new(self.hashed)),
+        }
+    }
+}
+
+enum HashStep {
+    Done(HashableValue),
+    Descend(Node),
+}
+
+/// The hashable form of a value that holds no other values, or `None` for
+/// containers and objects.
+fn scalar_hashable(value: &Value) -> Option<HashableValue> {
+    Some(match value {
+        Value::None => HashableValue::None,
+        Value::Bool(b) => HashableValue::Bool(*b),
+        Value::I64(i) => HashableValue::I64(*i),
+        Value::Int(i) => HashableValue::Int(i.clone()),
+        Value::F64(f) => HashableValue::F64(*f),
+        Value::Bytes(b) => HashableValue::Bytes(b.clone()),
+        Value::String(s) => HashableValue::String(s.clone()),
+        Value::FrozenSet(s) => HashableValue::FrozenSet(s.clone()),
+        _ => return None,
+    })
+}
+
+/// One step of converting a value to a `HashableValue`. `objects` holds the
+/// objects being converted; meeting one again means its state contains it.
+fn hash_step(
+    value: &Value,
+    memo: &HashMap<*const (), HashableValue>,
+    objects: &HashSet<*const ()>,
+) -> Result<HashStep, Error> {
+    if let Some(hashed) = scalar_hashable(value) {
+        return Ok(HashStep::Done(hashed));
+    }
+    if !matches!(value, Value::Tuple(_) | Value::Object(_)) {
+        return Err(Error::Syntax(ErrorCode::ValueNotHashable));
+    }
+    let Some(node) = Node::from_value(value) else {
+        return value.object_ref().map_or(
+            Err(Error::Syntax(ErrorCode::ValueNotHashable)),
+            |object| object.inner().__hash__().map(HashStep::Done),
+        );
+    };
+    let addr = node.addr();
+    if let Some(hashed) = memo.get(&addr) {
+        return Ok(HashStep::Done(hashed.clone()));
+    }
+    if objects.contains(&addr) {
+        return Err(Error::Syntax(ErrorCode::ValueNotHashable));
+    }
+    Ok(HashStep::Descend(node))
+}
+
+/// Convert a tuple or object to a `HashableValue` with an explicit stack.
+fn hashable_tree(root: &Value) -> Result<HashableValue, Error> {
+    // Converted subtrees by identity, so a shared subtree is converted once
+    // and stays shared.
+    let mut memo: HashMap<*const (), HashableValue> = HashMap::new();
+    let mut objects: HashSet<*const ()> = HashSet::new();
+
+    let node = match hash_step(root, &memo, &objects)? {
+        HashStep::Done(hashed) => return Ok(hashed),
+        HashStep::Descend(node) => node,
+    };
+    if let Node::Object(_) = node {
+        objects.insert(node.addr());
+    }
+    let mut stack = vec![HashFrame {
+        node,
+        key: None,
+        idx: 0,
+        hashed: Vec::new(),
+    }];
+
+    loop {
+        let Some(frame) = stack.last_mut() else {
+            unreachable!("finishing the root frame returns");
+        };
+        let step = frame
+            .node
+            .with_child(frame.idx, |key, value| {
+                hash_step(value, &memo, &objects).map(|step| (key.cloned(), step))
+            })
+            .transpose()?;
+        frame.idx += 1;
+
+        let Some((key, step)) = step else {
+            let Some(done) = stack.pop() else {
+                unreachable!("the frame was just read");
+            };
+            let addr = done.node.addr();
+            objects.remove(&addr);
+            let key = done.key.clone();
+            let hashed = done.finish();
+            let Some(parent) = stack.last_mut() else {
+                return Ok(hashed);
+            };
+            memo.insert(addr, hashed.clone());
+            parent.push(key, hashed);
+            continue;
+        };
+
+        match step {
+            HashStep::Done(hashed) => frame.push(key, hashed),
+            HashStep::Descend(node) => {
+                if let Node::Object(_) = node {
+                    objects.insert(node.addr());
+                }
+                stack.push(HashFrame {
+                    node,
+                    key,
+                    idx: 0,
+                    hashed: Vec::new(),
+                });
+            }
+        }
+    }
+}
+
+/// Whether a value holds a NaN, or the container to search next.
+enum NanStep {
+    Found,
+    Clean,
+    Descend(Node),
+}
+
+/// One step of the NaN search. `seen` holds searched containers by identity,
+/// so a shared subtree is searched once.
+fn nan_step(value: &Value, seen: &mut HashSet<*const ()>) -> NanStep {
+    let addr = match value {
+        Value::F64(f) if f.is_nan() => return NanStep::Found,
+        Value::List(s) => s.addr(),
+        Value::Tuple(s) => s.addr(),
+        Value::Set(s) => s.addr(),
+        Value::FrozenSet(s) => s.addr(),
+        Value::Dict(s) => s.addr(),
+        // Object state is not searched.
+        _ => return NanStep::Clean,
+    };
+    if !seen.insert(addr) {
+        return NanStep::Clean;
+    }
+
+    let found = match value {
+        Value::Set(s) => hashables_contain_nan(Elements::Set(s.inner().iter()), seen),
+        Value::FrozenSet(s) => hashables_contain_nan(Elements::Set(s.inner().iter()), seen),
+        _ => return Node::from_value(value).map_or(NanStep::Clean, NanStep::Descend),
+    };
+
+    if found { NanStep::Found } else { NanStep::Clean }
+}
+
+fn hashables_contain_nan(elements: Elements<'_>, seen: &mut HashSet<*const ()>) -> bool {
+    let mut stack = vec![elements];
+    while let Some(elements) = stack.last_mut() {
+        let Some(element) = elements.next() else {
+            stack.pop();
+            continue;
+        };
+        if let HashableValue::F64(f) = element
+            && f.is_nan()
+        {
+            return true;
+        }
+        if let Some((children, addr)) = hashable_children(element)
+            && seen.insert(addr)
+        {
+            stack.push(children);
+        }
+    }
+
+    false
+}
+
+fn hashable_contains_nan(value: &HashableValue, seen: &mut HashSet<*const ()>) -> bool {
+    if let HashableValue::F64(f) = value {
+        return f.is_nan();
+    }
+
+    match hashable_children(value) {
+        Some((elements, addr)) if seen.insert(addr) => hashables_contain_nan(elements, seen),
+        _ => false,
+    }
+}
+
+/// A container whose height is being measured.
+struct DepthFrame {
+    children: DepthChildren,
+    addr: *const (),
+    idx: usize,
+    height: usize,
+}
+
+/// What a measured container holds.
+enum DepthChildren {
+    Node(Node),
+    // A custom object's `__reduce__` state, its one child as serde code sees
+    // it; taken when measured.
+    State(Option<Value>),
+}
+
+enum DepthStep {
+    Height(usize),
+    Descend(DepthChildren, *const ()),
+}
+
+/// One step of measuring nesting depth. `heights` holds measured containers
+/// by identity; `path` the containers being measured, which a cycle meets
+/// again.
+fn depth_step(
+    value: &Value,
+    heights: &mut HashMap<*const (), usize>,
+    path: &HashSet<*const ()>,
+) -> DepthStep {
+    let addr = match value {
+        Value::List(s) => s.addr(),
+        Value::Tuple(s) => s.addr(),
+        Value::Set(s) => s.addr(),
+        Value::FrozenSet(s) => s.addr(),
+        Value::Dict(s) => s.addr(),
+        Value::Object(s) => s.addr(),
+        _ => return DepthStep::Height(0),
+    };
+    if path.contains(&addr) {
+        return DepthStep::Height(0);
+    }
+    if let Some(&height) = heights.get(&addr) {
+        return DepthStep::Height(height);
+    }
+
+    match value {
+        Value::Set(s) => DepthStep::Height(set_height(addr, &s.inner(), heights)),
+        Value::FrozenSet(s) => DepthStep::Height(set_height(addr, s.inner(), heights)),
+        // Serde code reads a custom object by recursing into its reduce
+        // state, so it is one level above that state.
+        Value::Object(o) if dict_object(&**o.inner()).is_none() => {
+            let state = o.inner().__reduce__().state_or_none();
+            DepthStep::Descend(DepthChildren::State(Some(state)), addr)
+        }
+        _ => Node::from_value(value).map_or(DepthStep::Height(0), |node| {
+            DepthStep::Descend(DepthChildren::Node(node), addr)
+        }),
+    }
+}
+
+fn set_height(
+    addr: *const (),
+    set: &BTreeSet<HashableValue>,
+    heights: &mut HashMap<*const (), usize>,
+) -> usize {
+    let deepest = set
         .iter()
-        .cloned()
-        .map(HashableValue::into_value)
-        .collect::<Vec<_>>()
-        .into()
+        .map(|element| hashable_height(element, heights))
+        .max()
+        .unwrap_or(0);
+    heights.insert(addr, deepest + 1);
+
+    deepest + 1
+}
+
+/// Elements and identity of a hashable tuple or frozenset.
+fn hashable_children(value: &HashableValue) -> Option<(Elements<'_>, *const ())> {
+    match value {
+        HashableValue::Tuple(t) => Some((Elements::Tuple(t.inner().iter()), t.addr())),
+        HashableValue::FrozenSet(s) => Some((Elements::Set(s.inner().iter()), s.addr())),
+        _ => None,
+    }
+}
+
+fn hashable_height(root: &HashableValue, heights: &mut HashMap<*const (), usize>) -> usize {
+    let Some((elements, addr)) = hashable_children(root) else {
+        return 0;
+    };
+    if let Some(&height) = heights.get(&addr) {
+        return height;
+    }
+
+    let mut stack = vec![(elements, addr, 0)];
+    loop {
+        let Some((elements, _, deepest)) = stack.last_mut() else {
+            unreachable!("finishing the root frame returns");
+        };
+        if let Some(element) = elements.next() {
+            if let Some((child_elements, child_addr)) = hashable_children(element) {
+                match heights.get(&child_addr) {
+                    Some(&height) => *deepest = (*deepest).max(height),
+                    None => stack.push((child_elements, child_addr, 0)),
+                }
+            }
+            continue;
+        }
+
+        let height = *deepest + 1;
+        let Some((_, done, _)) = stack.pop() else {
+            unreachable!("the frame was just read");
+        };
+        heights.insert(done, height);
+        match stack.last_mut() {
+            Some((_, _, parent)) => *parent = (*parent).max(height),
+            None => return height,
+        }
+    }
 }
 
 impl Value {
@@ -691,50 +1431,141 @@ impl Value {
             Value::Bytes(b) => Ok(HashableValue::Bytes(b)),
             Value::String(s) => Ok(HashableValue::String(s)),
             Value::FrozenSet(v) => Ok(HashableValue::FrozenSet(v)),
-            Value::Tuple(v) => values_to_hashable(v).map(HashableValue::Tuple),
-            Value::Object(o) => o.inner().__hash__(),
+            Value::Tuple(ref t) => {
+                // Tuples of scalars, such as most dict keys, need no walk.
+                let flat: Option<Vec<HashableValue>> =
+                    t.inner().iter().map(scalar_hashable).collect();
+                match flat {
+                    Some(items) => Ok(HashableValue::Tuple(SharedFrozen::new(items))),
+                    None => hashable_tree(&self),
+                }
+            }
+            Value::Object(_) => hashable_tree(&self),
             _ => Err(Error::Syntax(ErrorCode::ValueNotHashable)),
         }
     }
 
     /// Returns true if this value or any nested value contains a NaN float.
     pub fn contains_nan(&self) -> bool {
-        match self {
-            Value::F64(f) => f.is_nan(),
-            Value::List(v) => v.inner().iter().any(|v| v.contains_nan()),
-            Value::Tuple(v) => v.inner().iter().any(|v| v.contains_nan()),
-            Value::Set(v) => v.inner().iter().any(|v| v.contains_nan()),
-            Value::FrozenSet(v) => v.inner().iter().any(|v| v.contains_nan()),
-            Value::Dict(v) => v
-                .inner()
-                .iter()
-                .any(|(k, v)| k.contains_nan() || v.contains_nan()),
-            _ => false,
+        let mut seen = HashSet::new();
+        let mut stack = match nan_step(self, &mut seen) {
+            NanStep::Found => return true,
+            NanStep::Clean => return false,
+            NanStep::Descend(node) => vec![(node, 0)],
+        };
+
+        while let Some((node, idx)) = stack.last_mut() {
+            let step = node.with_child(*idx, |key, value| {
+                if key.is_some_and(|key| hashable_contains_nan(key, &mut seen)) {
+                    NanStep::Found
+                } else {
+                    nan_step(value, &mut seen)
+                }
+            });
+            *idx += 1;
+            match step {
+                None => {
+                    stack.pop();
+                }
+                Some(NanStep::Found) => return true,
+                Some(NanStep::Clean) => {}
+                Some(NanStep::Descend(child)) => stack.push((child, 0)),
+            }
         }
+
+        false
     }
 
-    pub(crate) fn into_raw_hashable(self) -> Result<RawHashableValue, Error> {
-        match self {
-            Value::None => Ok(RawHashableValue::None),
-            Value::Bool(b) => Ok(RawHashableValue::Bool(b)),
-            Value::I64(i) => Ok(RawHashableValue::I64(i)),
-            Value::Int(i) => Ok(RawHashableValue::Int(i)),
-            Value::F64(f) => Ok(RawHashableValue::F64(f)),
-            Value::Bytes(b) => Ok(RawHashableValue::Bytes(b)),
-            Value::String(s) => Ok(RawHashableValue::String(s)),
-            Value::FrozenSet(v) => {
-                let v = v.inner();
-                let new = BTreeSet::from_iter(v.iter().cloned().map(|v| {
-                    v.into_value()
-                        .into_raw_hashable()
-                        .expect("failed to round-trip")
-                }));
+    /// Whether containers nest more than `limit` deep. A scalar has depth 0
+    /// and a container one more than its deepest key or element. A custom
+    /// object is one more than its `__reduce__` state, which serde code reads.
+    pub(crate) fn nests_deeper_than(&self, limit: usize) -> bool {
+        // Measured once per container, however often it is referenced.
+        let mut heights: HashMap<*const (), usize> = HashMap::new();
+        let mut path: HashSet<*const ()> = HashSet::new();
 
-                Ok(RawHashableValue::FrozenSet(SharedFrozen::new(new)))
+        let (children, addr) = match depth_step(self, &mut heights, &path) {
+            DepthStep::Height(height) => return height > limit,
+            DepthStep::Descend(children, addr) => (children, addr),
+        };
+        if limit == 0 {
+            return true;
+        }
+        path.insert(addr);
+        let mut stack = vec![DepthFrame {
+            children,
+            addr,
+            idx: 0,
+            height: 0,
+        }];
+
+        while let Some(frame) = stack.last_mut() {
+            let step = match &mut frame.children {
+                DepthChildren::Node(node) => node.with_child(frame.idx, |key, value| {
+                    let key_height = key.map_or(0, |key| hashable_height(key, &mut heights));
+                    (key_height, depth_step(value, &mut heights, &path))
+                }),
+                DepthChildren::State(state) => state
+                    .take()
+                    .map(|state| (0, depth_step(&state, &mut heights, &path))),
+            };
+            frame.idx += 1;
+
+            let Some((key_height, step)) = step else {
+                let height = frame.height + 1;
+                let addr = frame.addr;
+                stack.pop();
+                path.remove(&addr);
+                heights.insert(addr, height);
+                match stack.last_mut() {
+                    Some(parent) => parent.height = parent.height.max(height),
+                    None => return height > limit,
+                }
+                continue;
+            };
+
+            frame.height = frame.height.max(key_height);
+            match step {
+                DepthStep::Height(height) => frame.height = frame.height.max(height),
+                DepthStep::Descend(children, addr) => {
+                    // Each frame is one level, so a stack this tall already
+                    // exceeds the limit.
+                    if stack.len() == limit {
+                        return true;
+                    }
+                    path.insert(addr);
+                    stack.push(DepthFrame {
+                        children,
+                        addr,
+                        idx: 0,
+                        height: 0,
+                    });
+                }
             }
-            Value::Tuple(v) => values_to_raw_hashable(v).map(RawHashableValue::Tuple),
-            Value::Object(o) => o.inner().__hash__()?.into_value().into_raw_hashable(),
-            _ => Err(Error::Syntax(ErrorCode::ValueNotHashable)),
+        }
+
+        false
+    }
+
+    /// Free this value's container, moving its nested values to `garbage`,
+    /// if this holds the last strong reference to it.
+    fn dismantle(self, garbage: &mut Vec<Garbage>) {
+        match self {
+            Value::List(s) => s.dismantle(garbage),
+            Value::Tuple(s) => s.dismantle(garbage),
+            Value::Set(s) => s.dismantle(garbage),
+            Value::FrozenSet(s) => s.dismantle(garbage),
+            Value::Dict(s) => s.dismantle(garbage),
+            Value::Object(s) => s.dismantle(garbage),
+            // Scalars, strings, bytes and back-edges own no values.
+            Value::None
+            | Value::Bool(_)
+            | Value::I64(_)
+            | Value::Int(_)
+            | Value::F64(_)
+            | Value::Bytes(_)
+            | Value::String(_)
+            | Value::Weak(_) => {}
         }
     }
 }
@@ -742,158 +1573,544 @@ impl Value {
 impl HashableValue {
     /// Returns true if this value or any nested value contains a NaN float.
     pub fn contains_nan(&self) -> bool {
-        match self {
-            HashableValue::F64(f) => f.is_nan(),
-            HashableValue::Tuple(v) => v.inner().iter().any(|v| v.contains_nan()),
-            HashableValue::FrozenSet(v) => v.inner().iter().any(|v| v.contains_nan()),
-            _ => false,
-        }
+        hashable_contains_nan(self, &mut HashSet::new())
     }
 
     /// Convert the value into its non-hashable version.  This always works.
     pub fn into_value(self) -> Value {
         match self {
-            HashableValue::None => Value::None,
-            HashableValue::Bool(b) => Value::Bool(b),
-            HashableValue::I64(i) => Value::I64(i),
-            HashableValue::Int(i) => Value::Int(i),
-            HashableValue::F64(f) => Value::F64(f),
-            HashableValue::Bytes(b) => Value::Bytes(b),
-            HashableValue::String(s) => Value::String(s),
-            HashableValue::FrozenSet(v) => Value::FrozenSet(v),
-            HashableValue::Tuple(v) => Value::Tuple(hashable_to_values(v)),
+            HashableValue::Tuple(t) => hashable_tuple_into_value(&t),
+            other => scalar_hashable_into_value(&other),
+        }
+    }
+
+    /// Free this value's container, moving its nested values to `garbage`,
+    /// if this holds the last strong reference to it.
+    fn dismantle(self, garbage: &mut Vec<Garbage>) {
+        match self {
+            HashableValue::Tuple(s) => s.dismantle(garbage),
+            HashableValue::FrozenSet(s) => s.dismantle(garbage),
+            // Scalars, strings and bytes own no values.
+            HashableValue::None
+            | HashableValue::Bool(_)
+            | HashableValue::I64(_)
+            | HashableValue::Int(_)
+            | HashableValue::F64(_)
+            | HashableValue::Bytes(_)
+            | HashableValue::String(_) => {}
         }
     }
 }
 
-fn write_elements<'a, I, T>(
-    f: &mut fmt::Formatter,
-    it: I,
-    prefix: &'static str,
-    suffix: &'static str,
-    len: usize,
-    always_comma: bool,
-) -> fmt::Result
-where
-    I: Iterator<Item = &'a T>,
-    T: fmt::Display + 'a,
-{
-    f.write_str(prefix)?;
-    for (i, item) in it.enumerate() {
-        if i < len - 1 || always_comma {
-            write!(f, "{item}, ")?;
-        } else {
-            write!(f, "{item}")?;
+/// `into_value` for anything but a tuple, which is the only hashable whose
+/// `Value` form differs below the top.
+fn scalar_hashable_into_value(value: &HashableValue) -> Value {
+    match value {
+        HashableValue::None => Value::None,
+        HashableValue::Bool(b) => Value::Bool(*b),
+        HashableValue::I64(i) => Value::I64(*i),
+        HashableValue::Int(i) => Value::Int(i.clone()),
+        HashableValue::F64(f) => Value::F64(*f),
+        HashableValue::Bytes(b) => Value::Bytes(b.clone()),
+        HashableValue::String(s) => Value::String(s.clone()),
+        HashableValue::FrozenSet(s) => Value::FrozenSet(s.clone()),
+        HashableValue::Tuple(t) => hashable_tuple_into_value(t),
+    }
+}
+
+fn hashable_tuple_into_value(root: &SharedFrozen<Vec<HashableValue>>) -> Value {
+    // Converted tuples by identity, so a shared tuple is converted once and
+    // stays shared.
+    let mut memo: HashMap<*const (), Value> = HashMap::new();
+    let mut stack = vec![(root.inner().iter(), root.addr(), Vec::new())];
+
+    loop {
+        let Some((elements, _, values)) = stack.last_mut() else {
+            unreachable!("finishing the root frame returns");
+        };
+        match elements.next() {
+            Some(HashableValue::Tuple(t)) => match memo.get(&t.addr()) {
+                Some(value) => values.push(value.clone()),
+                None => stack.push((t.inner().iter(), t.addr(), Vec::new())),
+            },
+            Some(other) => values.push(scalar_hashable_into_value(other)),
+            None => {
+                let Some((_, addr, values)) = stack.pop() else {
+                    unreachable!("the frame was just read");
+                };
+                let value = Value::Tuple(SharedFrozen::new(values));
+                let Some((_, _, parent)) = stack.last_mut() else {
+                    return value;
+                };
+                memo.insert(addr, value.clone());
+                parent.push(value);
+            }
         }
     }
-    f.write_str(suffix)
+}
+
+/// Drop values moved out of freed payloads. Each value's own container is
+/// freed and its children moved onto `garbage` before they drop, so no drop
+/// recurses.
+fn free(mut garbage: Vec<Garbage>) {
+    while let Some(top) = garbage.last_mut() {
+        let orphan = top.next();
+        // Release an exhausted parent before descending, so a chain of
+        // one-element containers keeps `garbage` short.
+        if top.is_empty() {
+            garbage.pop();
+        }
+
+        match orphan {
+            Some(Orphan::Value(value)) => value.dismantle(&mut garbage),
+            Some(Orphan::Hashable(value)) => value.dismantle(&mut garbage),
+            Some(Orphan::Entry(key, value)) => {
+                key.dismantle(&mut garbage);
+                value.dismantle(&mut garbage);
+            }
+            // Only an iterator pushed empty yields nothing; it is popped above.
+            None => {}
+        }
+    }
+}
+
+fn dict_object(object: &dyn PickleObject) -> Option<&DictObject> {
+    object.as_any().downcast_ref::<DictObject>()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Style {
+    Display,
+    Debug,
+}
+
+/// A container being formatted, and the text that closes it.
+struct FmtFrame {
+    node: Node,
+    idx: usize,
+    close: &'static str,
+}
+
+/// A hashable container being formatted, and the text that closes it.
+struct HashableFmtFrame<'a> {
+    elements: Elements<'a>,
+    first: bool,
+    close: &'static str,
+}
+
+fn write_value(f: &mut fmt::Formatter<'_>, root: &Value, style: Style) -> fmt::Result {
+    let mut stack: Vec<FmtFrame> = open_value(f, root, style)?.into_iter().collect();
+
+    while let Some(frame) = stack.last_mut() {
+        let first = frame.idx == 0;
+        let opened = frame.node.with_child(frame.idx, |key, value| {
+            if !first {
+                f.write_str(", ")?;
+            }
+            if let Some(key) = key {
+                write_hashable(f, key, style)?;
+                f.write_str(": ")?;
+            }
+            open_value(f, value, style)
+        });
+        frame.idx += 1;
+        match opened {
+            Some(child) => stack.extend(child?),
+            None => {
+                f.write_str(frame.close)?;
+                stack.pop();
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Write a scalar, or the opening of a container and return its frame.
+fn open_value(
+    f: &mut fmt::Formatter<'_>,
+    value: &Value,
+    style: Style,
+) -> Result<Option<FmtFrame>, fmt::Error> {
+    // Like `RefCell`'s own Debug: a container borrowed for writing cannot be
+    // read.
+    let borrowed = match value {
+        Value::List(s) => s.is_borrowed_mut(),
+        Value::Set(s) => s.is_borrowed_mut(),
+        Value::Dict(s) => s.is_borrowed_mut(),
+        Value::Object(s) => s.is_borrowed_mut(),
+        _ => false,
+    };
+    if borrowed {
+        f.write_str("<borrowed>")?;
+        return Ok(None);
+    }
+
+    let (node, open, close) = match (value, style) {
+        (Value::List(s), Style::Display) => (Node::List(s.clone()), "[", "]"),
+        (Value::List(s), Style::Debug) => (Node::List(s.clone()), "List([", "])"),
+        (Value::Tuple(s), Style::Display) => {
+            let close = if s.inner().len() == 1 { ", )" } else { ")" };
+            (Node::Tuple(s.clone()), "(", close)
+        }
+        (Value::Tuple(s), Style::Debug) => (Node::Tuple(s.clone()), "Tuple([", "])"),
+        (Value::Dict(s), Style::Display) => (Node::Dict(s.clone()), "{", "}"),
+        (Value::Dict(s), Style::Debug) => (Node::Dict(s.clone()), "Dict({", "})"),
+        (Value::Object(o), _) => return open_object(f, o, style),
+        (Value::Set(s), _) => {
+            write_set(f, &s.inner(), false, style)?;
+            return Ok(None);
+        }
+        (Value::FrozenSet(s), _) => {
+            write_set(f, s.inner(), true, style)?;
+            return Ok(None);
+        }
+        (Value::Weak(_), Style::Display) => {
+            f.write_str("...")?;
+            return Ok(None);
+        }
+        (Value::Weak(w), Style::Debug) => {
+            write!(f, "Weak({w:?})")?;
+            return Ok(None);
+        }
+        (Value::None, _) => {
+            f.write_str("None")?;
+            return Ok(None);
+        }
+        (Value::Bool(b), _) => {
+            write_bool(f, *b, style)?;
+            return Ok(None);
+        }
+        (Value::I64(i), Style::Display) => {
+            write!(f, "{i}")?;
+            return Ok(None);
+        }
+        (Value::I64(i), Style::Debug) => {
+            write!(f, "I64({i})")?;
+            return Ok(None);
+        }
+        (Value::Int(i), Style::Display) => {
+            write!(f, "{i}")?;
+            return Ok(None);
+        }
+        (Value::Int(i), Style::Debug) => {
+            write!(f, "Int({i})")?;
+            return Ok(None);
+        }
+        (Value::F64(v), Style::Display) => {
+            write!(f, "{v}")?;
+            return Ok(None);
+        }
+        (Value::F64(v), Style::Debug) => {
+            write!(f, "F64({v:?})")?;
+            return Ok(None);
+        }
+        (Value::Bytes(b), _) => {
+            write_bytes(f, b.inner(), style)?;
+            return Ok(None);
+        }
+        (Value::String(s), _) => {
+            write_string(f, s.inner(), style)?;
+            return Ok(None);
+        }
+    };
+
+    f.write_str(open)?;
+
+    Ok(Some(FmtFrame {
+        node,
+        idx: 0,
+        close,
+    }))
+}
+
+fn open_object(
+    f: &mut fmt::Formatter<'_>,
+    object: &Shared<Box<dyn PickleObject>>,
+    style: Style,
+) -> Result<Option<FmtFrame>, fmt::Error> {
+    let inner = object.inner();
+    let Some(dict) = dict_object(&**inner) else {
+        match style {
+            Style::Display => write!(f, "{inner}")?,
+            Style::Debug => write!(f, "Object({inner:?})")?,
+        }
+        return Ok(None);
+    };
+
+    // Matches `DictObject`'s own Display and Debug.
+    let (module, class) = dict.class_info();
+    let close = match style {
+        Style::Display => {
+            write!(f, "<{module}.{class} {{")?;
+            "}>"
+        }
+        Style::Debug => {
+            write!(
+                f,
+                "Object(DictObject {{ module: {module:?}, class: {class:?}, state: {{"
+            )?;
+            "} })"
+        }
+    };
+
+    Ok(Some(FmtFrame {
+        node: Node::Object(object.clone()),
+        idx: 0,
+        close,
+    }))
+}
+
+fn write_bool(f: &mut fmt::Formatter<'_>, b: bool, style: Style) -> fmt::Result {
+    match (style, b) {
+        (Style::Display, true) => f.write_str("True"),
+        (Style::Display, false) => f.write_str("False"),
+        (Style::Debug, _) => write!(f, "Bool({b})"),
+    }
+}
+
+fn write_bytes(f: &mut fmt::Formatter<'_>, bytes: &Vec<u8>, style: Style) -> fmt::Result {
+    match style {
+        Style::Display => write!(f, "b{bytes:?}"),
+        Style::Debug => write!(f, "Bytes({bytes:?})"),
+    }
+}
+
+fn write_string(f: &mut fmt::Formatter<'_>, string: &str, style: Style) -> fmt::Result {
+    match style {
+        Style::Display => write!(f, "{string:?}"),
+        Style::Debug => write!(f, "String({string:?})"),
+    }
+}
+
+fn write_set(
+    f: &mut fmt::Formatter<'_>,
+    set: &BTreeSet<HashableValue>,
+    frozen: bool,
+    style: Style,
+) -> fmt::Result {
+    let (open, close) = match (frozen, style) {
+        (false, Style::Display) if set.is_empty() => return f.write_str("set()"),
+        (false, Style::Display) => ("{", "}"),
+        (false, Style::Debug) => ("Set({", "})"),
+        (true, Style::Display) => ("frozenset([", "])"),
+        (true, Style::Debug) => ("FrozenSet({", "})"),
+    };
+    f.write_str(open)?;
+
+    let frame = HashableFmtFrame {
+        elements: Elements::Set(set.iter()),
+        first: true,
+        close,
+    };
+    write_hashables(f, vec![frame], style)
+}
+
+fn write_hashable(f: &mut fmt::Formatter<'_>, value: &HashableValue, style: Style) -> fmt::Result {
+    let stack = open_hashable(f, value, style)?.into_iter().collect();
+    write_hashables(f, stack, style)
+}
+
+fn write_hashables<'a>(
+    f: &mut fmt::Formatter<'_>,
+    mut stack: Vec<HashableFmtFrame<'a>>,
+    style: Style,
+) -> fmt::Result {
+    while let Some(frame) = stack.last_mut() {
+        let Some(value) = frame.elements.next() else {
+            f.write_str(frame.close)?;
+            stack.pop();
+            continue;
+        };
+        if !frame.first {
+            f.write_str(", ")?;
+        }
+        frame.first = false;
+        stack.extend(open_hashable(f, value, style)?);
+    }
+
+    Ok(())
+}
+
+/// Write a scalar, or the opening of a container and return its frame.
+fn open_hashable<'a>(
+    f: &mut fmt::Formatter<'_>,
+    value: &'a HashableValue,
+    style: Style,
+) -> Result<Option<HashableFmtFrame<'a>>, fmt::Error> {
+    let (elements, open, close) = match (value, style) {
+        (HashableValue::Tuple(t), Style::Display) => {
+            let close = if t.inner().len() == 1 { ", )" } else { ")" };
+            (Elements::Tuple(t.inner().iter()), "(", close)
+        }
+        (HashableValue::Tuple(t), Style::Debug) => {
+            (Elements::Tuple(t.inner().iter()), "Tuple([", "])")
+        }
+        (HashableValue::FrozenSet(s), Style::Display) => {
+            (Elements::Set(s.inner().iter()), "frozenset([", "])")
+        }
+        (HashableValue::FrozenSet(s), Style::Debug) => {
+            (Elements::Set(s.inner().iter()), "FrozenSet({", "})")
+        }
+        (HashableValue::None, _) => {
+            f.write_str("None")?;
+            return Ok(None);
+        }
+        (HashableValue::Bool(b), _) => {
+            write_bool(f, *b, style)?;
+            return Ok(None);
+        }
+        (HashableValue::I64(i), Style::Display) => {
+            write!(f, "{i}")?;
+            return Ok(None);
+        }
+        (HashableValue::I64(i), Style::Debug) => {
+            write!(f, "I64({i})")?;
+            return Ok(None);
+        }
+        (HashableValue::Int(i), Style::Display) => {
+            write!(f, "{i}")?;
+            return Ok(None);
+        }
+        (HashableValue::Int(i), Style::Debug) => {
+            write!(f, "Int({i})")?;
+            return Ok(None);
+        }
+        (HashableValue::F64(v), Style::Display) => {
+            write!(f, "{v}")?;
+            return Ok(None);
+        }
+        (HashableValue::F64(v), Style::Debug) => {
+            write!(f, "F64({v:?})")?;
+            return Ok(None);
+        }
+        (HashableValue::Bytes(b), _) => {
+            write_bytes(f, b.inner(), style)?;
+            return Ok(None);
+        }
+        (HashableValue::String(s), _) => {
+            write_string(f, s.inner(), style)?;
+            return Ok(None);
+        }
+    };
+
+    f.write_str(open)?;
+
+    Ok(Some(HashableFmtFrame {
+        elements,
+        first: true,
+        close,
+    }))
 }
 
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match *self {
-            Value::None => write!(f, "None"),
-            Value::Bool(b) => write!(f, "{}", if b { "True" } else { "False" }),
-            Value::I64(i) => write!(f, "{i}"),
-            Value::Int(ref i) => write!(f, "{i}"),
-            Value::F64(v) => write!(f, "{v}"),
-            Value::Bytes(ref b) => write!(f, "b{:?}", b.inner()),
-            Value::String(ref s) => write!(f, "{:?}", s.inner()),
-            Value::List(ref v) => {
-                let v = v.inner();
-                write_elements(f, v.iter(), "[", "]", v.len(), false)
-            }
-            Value::Tuple(ref v) => {
-                let v = v.inner();
-                write_elements(f, v.iter(), "(", ")", v.len(), v.len() == 1)
-            }
-            Value::FrozenSet(ref v) => {
-                let v = v.inner();
-                write_elements(f, v.iter(), "frozenset([", "])", v.len(), false)
-            }
-            Value::Set(ref v) => {
-                let v = v.inner();
-                if v.is_empty() {
-                    write!(f, "set()")
-                } else {
-                    write_elements(f, v.iter(), "{", "}", v.len(), false)
-                }
-            }
-            Value::Dict(ref v) => {
-                write!(f, "{{")?;
-                let v = v.inner();
-                for (i, (key, value)) in v.iter().enumerate() {
-                    if i < v.len() - 1 {
-                        write!(f, "{key}: {value}, ")?;
-                    } else {
-                        write!(f, "{key}: {value}")?;
-                    }
-                }
-                write!(f, "}}")
-            }
-            Value::Object(ref o) => write!(f, "{}", o.inner()),
-            Value::Weak(_) => write!(f, "..."),
-        }
+        write_value(f, self, Style::Display)
+    }
+}
+
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write_value(f, self, Style::Debug)
     }
 }
 
 impl fmt::Display for HashableValue {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match *self {
-            HashableValue::None => write!(f, "None"),
-            HashableValue::Bool(b) => write!(f, "{}", if b { "True" } else { "False" }),
-            HashableValue::I64(i) => write!(f, "{i}"),
-            HashableValue::Int(ref i) => write!(f, "{i}"),
-            HashableValue::F64(v) => write!(f, "{v}"),
-            HashableValue::Bytes(ref b) => {
-                let b = b.inner();
-                write!(f, "b{b:?}")
-            }
-            HashableValue::String(ref s) => {
-                let s = s.inner();
-                write!(f, "{s:?}")
-            }
-            HashableValue::Tuple(ref v) => {
-                let v = v.inner();
-                write_elements(f, v.iter(), "(", ")", v.len(), v.len() == 1)
-            }
-            HashableValue::FrozenSet(ref v) => {
-                let v = v.inner();
-                write_elements(f, v.iter(), "frozenset([", "])", v.len(), false)
-            }
-        }
+        write_hashable(f, self, Style::Display)
+    }
+}
+
+impl fmt::Debug for HashableValue {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write_hashable(f, self, Style::Debug)
     }
 }
 
 impl PartialEq for HashableValue {
     fn eq(&self, other: &HashableValue) -> bool {
-        use self::HashableValue::*;
-        match (self, other) {
-            (None, None) => true,
-            (Bool(a), Bool(b)) => a == b,
-            // Cross-type numeric equality, matching Python semantics
-            (Bool(a), I64(b)) => (*a as i64) == *b,
-            (I64(a), Bool(b)) => *a == (*b as i64),
-            (I64(a), I64(b)) => a == b,
-            (I64(a), Int(b)) => BigInt::from(*a) == **b,
-            (Int(a), I64(b)) => **a == BigInt::from(*b),
-            (Int(a), Int(b)) => a == b,
-            // Float comparisons use IEEE 754 semantics (NaN != NaN, -0.0 == 0.0)
-            (F64(a), F64(b)) => a == b,
-            (Bool(a), F64(b)) => (*a as i64 as f64) == *b,
-            (F64(a), Bool(b)) => *a == (*b as i64 as f64),
-            // Use exact comparison via float_bigint_ord to avoid f64 precision loss
-            (I64(a), F64(b)) => float_bigint_ord(&BigInt::from(*a), *b) == Ordering::Equal,
-            (F64(a), I64(b)) => float_bigint_ord(&BigInt::from(*b), *a) == Ordering::Equal,
-            (Int(a), F64(b)) => float_bigint_ord(a, *b) == Ordering::Equal,
-            (F64(a), Int(b)) => float_bigint_ord(b, *a) == Ordering::Equal,
-            (Bytes(a), Bytes(b)) => a == b,
-            (String(a), String(b)) => a == b,
-            (FrozenSet(a), FrozenSet(b)) => a == b,
-            (Tuple(a), Tuple(b)) => a == b,
-            _ => false,
+        // The innermost open level lives in `cur`; `stack` only holds outer
+        // levels, so comparing flat tuples never allocates.
+        let mut stack: Vec<(Elements<'_>, Elements<'_>)> = Vec::new();
+        let mut cur: Option<(Elements<'_>, Elements<'_>)> = None;
+        let mut pair = Some((self, other));
+
+        loop {
+            if let Some((a, b)) = pair.take() {
+                match shallow_hashable_eq(a, b) {
+                    Compare::Equal => {}
+                    Compare::Unequal => return false,
+                    Compare::Descend(a, b) => {
+                        if let Some(outer) = cur.replace((a, b)) {
+                            stack.push(outer);
+                        }
+                    }
+                }
+            }
+
+            let Some((a, b)) = cur.as_mut() else {
+                return true;
+            };
+            match (a.next(), b.next()) {
+                (Some(a), Some(b)) => pair = Some((a, b)),
+                _ => cur = stack.pop(),
+            }
         }
     }
+}
+
+fn shallow_hashable_eq<'a>(a: &'a HashableValue, b: &'a HashableValue) -> Compare<Elements<'a>> {
+    use self::HashableValue::*;
+
+    let equal = match (a, b) {
+        (None, None) => true,
+        (Bool(a), Bool(b)) => a == b,
+        // Cross-type numeric equality, matching Python semantics
+        (Bool(a), I64(b)) => (*a as i64) == *b,
+        (I64(a), Bool(b)) => *a == (*b as i64),
+        (I64(a), I64(b)) => a == b,
+        (I64(a), Int(b)) => BigInt::from(*a) == **b,
+        (Int(a), I64(b)) => **a == BigInt::from(*b),
+        (Int(a), Int(b)) => a == b,
+        // Float comparisons use IEEE 754 semantics (NaN != NaN, -0.0 == 0.0)
+        (F64(a), F64(b)) => a == b,
+        (Bool(a), F64(b)) => (*a as i64 as f64) == *b,
+        (F64(a), Bool(b)) => *a == (*b as i64 as f64),
+        // Use exact comparison via float_bigint_ord to avoid f64 precision loss
+        (I64(a), F64(b)) => float_bigint_ord(&BigInt::from(*a), *b) == Ordering::Equal,
+        (F64(a), I64(b)) => float_bigint_ord(&BigInt::from(*b), *a) == Ordering::Equal,
+        (Int(a), F64(b)) => float_bigint_ord(a, *b) == Ordering::Equal,
+        (F64(a), Int(b)) => float_bigint_ord(b, *a) == Ordering::Equal,
+        (Bytes(a), Bytes(b)) => a == b,
+        (String(a), String(b)) => a == b,
+        (FrozenSet(a), FrozenSet(b)) => {
+            if a.ptr_eq(b) {
+                return Compare::Equal;
+            }
+            if a.inner().len() != b.inner().len() {
+                return Compare::Unequal;
+            }
+            return Compare::Descend(
+                Elements::Set(a.inner().iter()),
+                Elements::Set(b.inner().iter()),
+            );
+        }
+        (Tuple(a), Tuple(b)) => {
+            if a.ptr_eq(b) {
+                return Compare::Equal;
+            }
+            if a.inner().len() != b.inner().len() {
+                return Compare::Unequal;
+            }
+            return Compare::Descend(
+                Elements::Tuple(a.inner().iter()),
+                Elements::Tuple(b.inner().iter()),
+            );
+        }
+        _ => false,
+    };
+
+    equal.into()
 }
 
 impl Eq for HashableValue {}
@@ -915,65 +2132,118 @@ impl PartialOrd for HashableValue {
 /// similar to Python 2's ordering of different types.
 impl Ord for HashableValue {
     fn cmp(&self, other: &HashableValue) -> Ordering {
-        use self::HashableValue::*;
-        match *self {
-            None => match *other {
-                None => Ordering::Equal,
-                _ => Ordering::Less,
-            },
-            Bool(b) => match *other {
-                None => Ordering::Greater,
-                Bool(b2) => b.cmp(&b2),
-                I64(i2) => (b as i64).cmp(&i2),
-                Int(ref bi) => BigInt::from(b as i64).cmp(bi.as_ref()),
-                F64(f) => float_ord(b as i64 as f64, f),
-                _ => Ordering::Less,
-            },
-            I64(i) => match *other {
-                None => Ordering::Greater,
-                Bool(b) => i.cmp(&(b as i64)),
-                I64(i2) => i.cmp(&i2),
-                Int(ref bi) => BigInt::from(i).cmp(bi.as_ref()),
-                F64(f) => float_bigint_ord(&BigInt::from(i), f),
-                _ => Ordering::Less,
-            },
-            Int(ref bi) => match *other {
-                None => Ordering::Greater,
-                Bool(b) => bi.as_ref().cmp(&BigInt::from(b as i64)),
-                I64(i) => bi.as_ref().cmp(&BigInt::from(i)),
-                Int(ref bi2) => bi.cmp(bi2),
-                F64(f) => float_bigint_ord(bi, f),
-                _ => Ordering::Less,
-            },
-            F64(f) => match *other {
-                None => Ordering::Greater,
-                Bool(b) => float_ord(f, b as i64 as f64),
-                I64(i) => float_bigint_ord(&BigInt::from(i), f).reverse(),
-                Int(ref bi) => float_bigint_ord(bi, f).reverse(),
-                F64(f2) => float_ord(f, f2),
-                _ => Ordering::Less,
-            },
-            Bytes(ref bs) => match *other {
-                String(_) | FrozenSet(_) | Tuple(_) => Ordering::Less,
-                Bytes(ref bs2) => bs.cmp(bs2),
-                _ => Ordering::Greater,
-            },
-            String(ref s) => match *other {
-                FrozenSet(_) | Tuple(_) => Ordering::Less,
-                String(ref s2) => s.cmp(s2),
-                _ => Ordering::Greater,
-            },
-            FrozenSet(ref s) => match *other {
-                Tuple(_) => Ordering::Less,
-                FrozenSet(ref s2) => s.cmp(s2),
-                _ => Ordering::Greater,
-            },
-            Tuple(ref t) => match *other {
-                Tuple(ref t2) => t.cmp(t2),
-                _ => Ordering::Greater,
-            },
+        // As in `eq`, only levels outside the innermost one go on the heap.
+        let mut stack: Vec<(Elements<'_>, Elements<'_>)> = Vec::new();
+        let mut cur: Option<(Elements<'_>, Elements<'_>)> = None;
+        let mut pair = Some((self, other));
+
+        loop {
+            if let Some((a, b)) = pair.take() {
+                match shallow_cmp(a, b) {
+                    Order::Done(Ordering::Equal) => {}
+                    Order::Done(ordering) => return ordering,
+                    Order::Descend(a, b) => {
+                        if let Some(outer) = cur.replace((a, b)) {
+                            stack.push(outer);
+                        }
+                    }
+                }
+            }
+
+            let Some((a, b)) = cur.as_mut() else {
+                return Ordering::Equal;
+            };
+            match (a.next(), b.next()) {
+                (Some(a), Some(b)) => pair = Some((a, b)),
+                (None, None) => cur = stack.pop(),
+                (None, Some(_)) => return Ordering::Less,
+                (Some(_), None) => return Ordering::Greater,
+            }
         }
     }
+}
+
+/// Ordering of two hashables without looking inside tuples or frozensets.
+enum Order<'a> {
+    Done(Ordering),
+    // Same-kind containers, ordered lexicographically by their elements.
+    Descend(Elements<'a>, Elements<'a>),
+}
+
+fn shallow_cmp<'a>(a: &'a HashableValue, b: &'a HashableValue) -> Order<'a> {
+    use self::HashableValue::*;
+
+    let ordering = match a {
+        None => match b {
+            None => Ordering::Equal,
+            _ => Ordering::Less,
+        },
+        Bool(x) => match b {
+            None => Ordering::Greater,
+            Bool(y) => x.cmp(y),
+            I64(y) => (*x as i64).cmp(y),
+            Int(y) => BigInt::from(*x as i64).cmp(y),
+            F64(y) => float_ord(*x as i64 as f64, *y),
+            _ => Ordering::Less,
+        },
+        I64(x) => match b {
+            None => Ordering::Greater,
+            Bool(y) => x.cmp(&(*y as i64)),
+            I64(y) => x.cmp(y),
+            Int(y) => BigInt::from(*x).cmp(y),
+            F64(y) => float_bigint_ord(&BigInt::from(*x), *y),
+            _ => Ordering::Less,
+        },
+        Int(x) => match b {
+            None => Ordering::Greater,
+            Bool(y) => x.as_ref().cmp(&BigInt::from(*y as i64)),
+            I64(y) => x.as_ref().cmp(&BigInt::from(*y)),
+            Int(y) => x.cmp(y),
+            F64(y) => float_bigint_ord(x, *y),
+            _ => Ordering::Less,
+        },
+        F64(x) => match b {
+            None => Ordering::Greater,
+            Bool(y) => float_ord(*x, *y as i64 as f64),
+            I64(y) => float_bigint_ord(&BigInt::from(*y), *x).reverse(),
+            Int(y) => float_bigint_ord(y, *x).reverse(),
+            F64(y) => float_ord(*x, *y),
+            _ => Ordering::Less,
+        },
+        Bytes(x) => match b {
+            String(_) | FrozenSet(_) | Tuple(_) => Ordering::Less,
+            Bytes(y) => x.cmp(y),
+            _ => Ordering::Greater,
+        },
+        String(x) => match b {
+            FrozenSet(_) | Tuple(_) => Ordering::Less,
+            String(y) => x.cmp(y),
+            _ => Ordering::Greater,
+        },
+        FrozenSet(x) => match b {
+            Tuple(_) => Ordering::Less,
+            FrozenSet(y) if x.ptr_eq(y) => Ordering::Equal,
+            FrozenSet(y) => {
+                return Order::Descend(
+                    Elements::Set(x.inner().iter()),
+                    Elements::Set(y.inner().iter()),
+                );
+            }
+            _ => Ordering::Greater,
+        },
+        Tuple(x) => match b {
+            Tuple(y) if x.ptr_eq(y) => Ordering::Equal,
+            Tuple(y) => {
+                return Order::Descend(
+                    Elements::Tuple(x.inner().iter()),
+                    Elements::Tuple(y.inner().iter()),
+                );
+            }
+            _ => Ordering::Greater,
+        },
+    };
+
+    Order::Done(ordering)
 }
 
 /// Total ordering for floats. Uses IEEE comparison (-0.0 == 0.0) with
@@ -988,11 +2258,6 @@ fn float_ord(f: f64, g: f64) -> Ordering {
             (false, false) => unreachable!(),
         },
     }
-}
-
-/// Alias used by the derived Ord for RawHashableValue.
-fn total_float_ord(f: f64, g: f64) -> Ordering {
-    float_ord(f, g)
 }
 
 /// Exact ordering between a BigInt and an f64, matching CPython's
@@ -1091,94 +2356,5 @@ fn float_bigint_ord(bi: &BigInt, f: f64) -> Ordering {
         magnitude_ord.reverse()
     } else {
         magnitude_ord
-    }
-}
-
-#[derive(Clone, PartialEq, Debug)]
-pub(crate) enum RawHashableValue {
-    /// None
-    None,
-    /// Boolean
-    Bool(bool),
-    /// Short integer
-    I64(i64),
-    /// Long integer
-    Int(Box<BigInt>),
-    /// Float
-    F64(f64),
-    /// Bytestring
-    Bytes(SharedFrozen<Vec<u8>>),
-    /// Unicode string
-    String(SharedFrozen<String>),
-    /// Tuple
-    Tuple(SharedFrozen<Vec<RawHashableValue>>),
-    /// Frozen (immutable) set
-    FrozenSet(SharedFrozen<BTreeSet<RawHashableValue>>),
-}
-
-impl std::cmp::Eq for RawHashableValue {}
-
-impl std::cmp::PartialOrd for RawHashableValue {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl std::cmp::Ord for RawHashableValue {
-    #[inline]
-    fn cmp(&self, other: &RawHashableValue) -> ::core::cmp::Ordering {
-        let __self_discr = match self {
-            RawHashableValue::None => 0,
-            RawHashableValue::Bool(_) => 1,
-            RawHashableValue::I64(_) => 2,
-            RawHashableValue::Int(_) => 3,
-            RawHashableValue::F64(_) => 4,
-            RawHashableValue::Bytes(_) => 5,
-            RawHashableValue::String(_) => 6,
-            RawHashableValue::Tuple(_) => 7,
-            RawHashableValue::FrozenSet(_) => 8,
-        };
-        let __arg1_discr = match other {
-            RawHashableValue::None => 0,
-            RawHashableValue::Bool(_) => 1,
-            RawHashableValue::I64(_) => 2,
-            RawHashableValue::Int(_) => 3,
-            RawHashableValue::F64(_) => 4,
-            RawHashableValue::Bytes(_) => 5,
-            RawHashableValue::String(_) => 6,
-            RawHashableValue::Tuple(_) => 7,
-            RawHashableValue::FrozenSet(_) => 8,
-        };
-
-        match ::core::cmp::Ord::cmp(&__self_discr, &__arg1_discr) {
-            ::core::cmp::Ordering::Equal => match (self, other) {
-                (RawHashableValue::Bool(__self_0), RawHashableValue::Bool(__arg1_0)) => {
-                    ::core::cmp::Ord::cmp(__self_0, __arg1_0)
-                }
-                (RawHashableValue::I64(__self_0), RawHashableValue::I64(__arg1_0)) => {
-                    ::core::cmp::Ord::cmp(__self_0, __arg1_0)
-                }
-                (RawHashableValue::Int(__self_0), RawHashableValue::Int(__arg1_0)) => {
-                    ::core::cmp::Ord::cmp(__self_0, __arg1_0)
-                }
-                (RawHashableValue::Bytes(__self_0), RawHashableValue::Bytes(__arg1_0)) => {
-                    ::core::cmp::Ord::cmp(__self_0, __arg1_0)
-                }
-                (RawHashableValue::String(__self_0), RawHashableValue::String(__arg1_0)) => {
-                    ::core::cmp::Ord::cmp(__self_0, __arg1_0)
-                }
-                (RawHashableValue::Tuple(__self_0), RawHashableValue::Tuple(__arg1_0)) => {
-                    ::core::cmp::Ord::cmp(__self_0, __arg1_0)
-                }
-                (RawHashableValue::FrozenSet(__self_0), RawHashableValue::FrozenSet(__arg1_0)) => {
-                    ::core::cmp::Ord::cmp(__self_0, __arg1_0)
-                }
-                (RawHashableValue::F64(__self_0), RawHashableValue::F64(__self_1)) => {
-                    total_float_ord(*__self_0, *__self_1)
-                }
-                _ => ::core::cmp::Ordering::Equal,
-            },
-            cmp => cmp,
-        }
     }
 }

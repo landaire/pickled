@@ -28,6 +28,8 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::convert::TryFrom;
 use std::fmt;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::io;
 use std::io::BufRead;
 use std::io::BufReader;
@@ -42,10 +44,11 @@ use crate::object::DictObject;
 use crate::object::ObjectFactory;
 use crate::value::Dict;
 use crate::value::HashableValue;
-use crate::value::RawHashableValue;
+use crate::value::Node;
 use crate::value::Shared;
 use crate::value::SharedFrozen;
 use crate::value::Value as V;
+use crate::value::downgrade_value;
 use std::collections::BTreeSet;
 
 use super::consts::*;
@@ -89,8 +92,13 @@ enum Item {
     // tuple of a `copy_reg._reconstructor` REDUCE, whose first element is a
     // class global). Kept transient so REDUCE can recover the globals; if such
     // a tuple is used as a plain value instead, it lossily becomes a
-    // `Value::Tuple` with each global replaced by `None`.
+    // `Value::Tuple` with each global replaced by `None`. Holds no `Args`.
     Args(Vec<Item>),
+    // An `Args` nested in another `Args`, already converted by
+    // `into_value_lossy`. REDUCE only reads globals at the top of its
+    // argument tuple, so converting early loses nothing and keeps `Args` one
+    // level deep however deeply such tuples nest.
+    Lossy(value::Value),
 }
 
 impl Item {
@@ -99,7 +107,7 @@ impl Item {
     /// `Value::None`). Used when an item is placed into a container.
     fn into_value_lossy(self) -> value::Value {
         match self {
-            Item::Value(v) => v,
+            Item::Value(v) | Item::Lossy(v) => v,
             Item::Global(_) => value::Value::None,
             Item::Args(items) => value::Value::Tuple(SharedFrozen::new(
                 items.into_iter().map(Item::into_value_lossy).collect(),
@@ -111,6 +119,79 @@ impl Item {
 impl From<value::Value> for Item {
     fn from(v: value::Value) -> Self {
         Item::Value(v)
+    }
+}
+
+/// Shallow identity of a tuple element, for the tuple dedup cache.
+#[derive(PartialEq, Eq)]
+enum TupleKeyPart {
+    None,
+    Bool(bool),
+    I64(i64),
+    Int(Box<BigInt>),
+    // Bit pattern, so 0.0 and -0.0 stay distinct. Never NaN: NaN != NaN, so
+    // sharing one tuple would make separate NaN tuples compare equal through
+    // the pointer check.
+    F64(u64),
+    // Short strings and bytes by content, so repeated records dedup.
+    Bytes(SharedFrozen<Vec<u8>>),
+    String(SharedFrozen<String>),
+    // Child tuples by identity: they were deduplicated when built, and the
+    // cache keeps every keyed tuple, and so its children, alive.
+    Tuple(*const ()),
+    FrozenSet(*const ()),
+    // Long strings and bytes by identity, so a key never hashes a large
+    // payload, however many tuples share it.
+    Long(*const ()),
+}
+
+// Hashes the same content that the derived `Eq` compares; strings and bytes
+// compare by content, not by pointer.
+impl Hash for TupleKeyPart {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            TupleKeyPart::None => {}
+            TupleKeyPart::Bool(b) => b.hash(state),
+            TupleKeyPart::I64(i) => i.hash(state),
+            TupleKeyPart::Int(i) => i.hash(state),
+            TupleKeyPart::F64(bits) => bits.hash(state),
+            TupleKeyPart::Bytes(b) => b.inner().hash(state),
+            TupleKeyPart::String(s) => s.inner().hash(state),
+            TupleKeyPart::Tuple(p) | TupleKeyPart::FrozenSet(p) | TupleKeyPart::Long(p) => {
+                p.hash(state)
+            }
+        }
+    }
+}
+
+impl TupleKeyPart {
+    /// The key of a tuple whose elements are all hashable without a deep walk.
+    fn tuple_key(values: &[V]) -> Option<Vec<TupleKeyPart>> {
+        const MAX_CONTENT_KEY: usize = 64;
+
+        values
+            .iter()
+            .map(|value| {
+                let part = match value {
+                    V::None => TupleKeyPart::None,
+                    V::Bool(b) => TupleKeyPart::Bool(*b),
+                    V::I64(i) => TupleKeyPart::I64(*i),
+                    V::Int(i) => TupleKeyPart::Int(i.clone()),
+                    V::F64(f) if f.is_nan() => return None,
+                    V::F64(f) => TupleKeyPart::F64(f.to_bits()),
+                    V::Bytes(b) if b.inner().len() > MAX_CONTENT_KEY => TupleKeyPart::Long(b.addr()),
+                    V::Bytes(b) => TupleKeyPart::Bytes(b.clone()),
+                    V::String(s) if s.inner().len() > MAX_CONTENT_KEY => TupleKeyPart::Long(s.addr()),
+                    V::String(s) => TupleKeyPart::String(s.clone()),
+                    V::Tuple(t) => TupleKeyPart::Tuple(t.addr()),
+                    V::FrozenSet(s) => TupleKeyPart::FrozenSet(s.addr()),
+                    V::List(_) | V::Set(_) | V::Dict(_) | V::Object(_) | V::Weak(_) => return None,
+                };
+
+                Some(part)
+            })
+            .collect()
     }
 }
 
@@ -144,6 +225,7 @@ pub struct DeOptions {
     replace_reconstructor_objects_with_dict: bool,
     drop_unhashable_keys: bool,
     object_factory: Option<ObjectFactory>,
+    max_depth: Option<usize>,
 }
 
 impl fmt::Debug for DeOptions {
@@ -177,6 +259,7 @@ impl fmt::Debug for DeOptions {
             "object_factory",
             &self.object_factory.as_ref().map(|_| "..."),
         )
+        .field("max_depth", &self.max_depth)
         .finish()
     }
 }
@@ -247,7 +330,7 @@ impl DeOptions {
         self
     }
 
-    /// Activate replacing recursive structures by `None`, instead of erroring out.
+    /// Replace recursive back-edges by `None` instead of a [`Value::Weak`](crate::Value::Weak).
     pub fn replace_recursive_structures(mut self) -> Self {
         self.replace_recursive_structures = true;
         self
@@ -276,6 +359,28 @@ impl DeOptions {
     /// to the default `DictObject` behavior.
     pub fn object_factory(mut self, factory: ObjectFactory) -> Self {
         self.object_factory = Some(factory);
+        self
+    }
+
+    /// Fail decoding with [`ErrorCode::NestingTooDeep`] when the decoded value
+    /// nests more than `depth` containers deep. A scalar has depth 0; a list,
+    /// tuple, dict, set, frozenset or `DictObject` is one more than its
+    /// deepest element or key, and a custom object one more than its
+    /// `__reduce__` state. The default is no limit.
+    ///
+    /// Decoding, dropping, comparing, formatting and writing [`Value`]s
+    /// handle any depth without recursion. Serde-based code recurses once per
+    /// level: typed decoding with the `from_*` functions, [`from_value`],
+    /// [`to_value`], and `Serialize` for `Value` (e.g. `serde_json::to_string`).
+    /// A limit bounds that recursion for values from `value_from_*` and
+    /// `from_*`. The check walks the decoded value once, reading custom
+    /// objects through `__reduce__` as serde code does.
+    ///
+    /// [`Value`]: crate::Value
+    /// [`from_value`]: crate::from_value
+    /// [`to_value`]: crate::to_value
+    pub fn max_depth(mut self, depth: usize) -> Self {
+        self.max_depth = Some(depth);
         self
     }
 }
@@ -324,8 +429,12 @@ pub struct Deserializer<R: Read> {
     memo_count: usize,
     stack: Vec<Item>,                // topmost items on the stack
     stacks: Vec<Vec<Item>>,          // items further down the stack, between MARKs
+    // Emptied MARK groups kept for reuse, so a MARK neither allocates nor
+    // preallocates. At most one per MARK ever nested, and only small ones.
+    spare_stacks: Vec<Vec<Item>>,
     strings_rc: HashMap<Vec<u8>, V>, // content-dedup of decoded strings
-    tuple_rc: BTreeMap<Vec<value::RawHashableValue>, V>, // content-dedup of tuples
+    // Dedup of tuples by shallow content; see `TupleKeyPart`.
+    tuple_rc: HashMap<Vec<TupleKeyPart>, V>,
     // Set when an unresolved global was demoted to `None` while building a
     // value. Used to error at the end unless `replace_unresolved_globals`.
     saw_unresolved_global: bool,
@@ -344,6 +453,7 @@ impl<R: Read> Deserializer<R> {
             memo_count: 0,
             stack: Vec::with_capacity(128),
             stacks: Vec::with_capacity(16),
+            spare_stacks: Vec::new(),
             options,
             strings_rc: Default::default(),
             tuple_rc: Default::default(),
@@ -462,11 +572,16 @@ impl<R: Read> Deserializer<R> {
         self.stacks.clear();
         self.saw_unresolved_global = false;
         self.dropped_entries.clear();
-        let mut value = self.parse_value()?;
+        let value = self.parse_value()?;
         if self.saw_unresolved_global && !self.options.replace_unresolved_globals {
             return Err(Error::Syntax(ErrorCode::UnresolvedGlobal));
         }
-        self.break_cycles(&mut value)?;
+        self.break_cycles(&value);
+        if let Some(limit) = self.options.max_depth
+            && value.nests_deeper_than(limit)
+        {
+            return Err(Error::Syntax(ErrorCode::NestingTooDeep(limit)));
+        }
         Ok(value)
     }
 
@@ -479,12 +594,12 @@ impl<R: Read> Deserializer<R> {
         item.into_value_lossy()
     }
 
-    /// Whether an item is, or transitively (through `Args` nesting) contains, a
-    /// bare unresolved global -- which `into_value_lossy` would silently map to
-    /// `None`. The old converter errored on these at any depth.
+    /// Whether an item is, or contains, a bare unresolved global -- which
+    /// `into_value_lossy` would silently map to `None`. The old converter
+    /// errored on these at any depth.
     fn item_contains_global(item: &Item) -> bool {
         match item {
-            Item::Global(_) => true,
+            Item::Global(_) | Item::Lossy(_) => true,
             Item::Args(items) => items.iter().any(Self::item_contains_global),
             Item::Value(_) => false,
         }
@@ -509,25 +624,25 @@ impl<R: Read> Deserializer<R> {
             .iter()
             .any(|it| matches!(it, Item::Global(_) | Item::Args(_)))
         {
+            let items = items
+                .into_iter()
+                .map(|item| match item {
+                    Item::Args(_) => Item::Lossy(item.into_value_lossy()),
+                    other => other,
+                })
+                .collect();
             return Item::Args(items);
         }
         let values: Vec<V> = items.into_iter().map(Item::into_value_lossy).collect();
-        // Content-dedup pure-value tuples, matching the old converter's tuple_rc.
-        let hashable: std::result::Result<Vec<RawHashableValue>, _> = values
-            .iter()
-            .cloned()
-            .map(|v| v.into_raw_hashable())
-            .collect();
-        if let Ok(key) = hashable {
-            if let Some(cached) = self.tuple_rc.get(&key) {
-                return Item::Value(cached.clone());
-            }
-            let value = V::Tuple(SharedFrozen::new(values));
-            self.tuple_rc.insert(key, value.clone());
-            Item::Value(value)
-        } else {
-            Item::Value(V::Tuple(SharedFrozen::new(values)))
+        let Some(key) = TupleKeyPart::tuple_key(&values) else {
+            return Item::Value(V::Tuple(SharedFrozen::new(values)));
+        };
+        if let Some(cached) = self.tuple_rc.get(&key) {
+            return Item::Value(cached.clone());
         }
+        let value = V::Tuple(SharedFrozen::new(values));
+        self.tuple_rc.insert(key, value.clone());
+        Item::Value(value)
     }
 
     fn list_from_items(items: Vec<V>) -> V {
@@ -630,7 +745,8 @@ impl<R: Read> Deserializer<R> {
                     return Ok(self.demote(item));
                 }
                 Opcode::Mark => {
-                    let stack = mem::replace(&mut self.stack, Vec::with_capacity(128));
+                    let fresh = self.spare_stacks.pop().unwrap_or_default();
+                    let stack = mem::replace(&mut self.stack, fresh);
                     self.stacks.push(stack);
                 }
                 Opcode::Pop => {
@@ -1005,8 +1121,14 @@ impl<R: Read> Deserializer<R> {
 
     // Pop a MARK group as public values (a bare global becomes `None`).
     fn pop_mark_values(&mut self) -> Result<Vec<V>> {
-        let items = self.pop_mark()?;
-        Ok(items.into_iter().map(|it| self.demote(it)).collect())
+        let mut items = self.pop_mark()?;
+        let values = items.drain(..).map(|it| self.demote(it)).collect();
+        // Large groups are rare; keeping them would only hold memory.
+        if items.capacity() <= 128 {
+            self.spare_stacks.push(items);
+        }
+
+        Ok(values)
     }
 
     // Push a clone of a memoized item. For containers this is an `Rc` clone, so
@@ -1598,127 +1720,129 @@ impl<R: Read> Deserializer<R> {
     }
 
     /// Break reference cycles in the finished value so they do not leak.
-    /// Identity-memoized DFS keyed by container `Rc` pointer, visiting each
-    /// unique container once (shared subtrees are not re-walked). A back-edge
-    /// inside a mutable container (`List`/`Dict`) is downgraded to
-    /// `Value::Weak`, or replaced with `None` when `replace_recursive_structures`
-    /// is set. For acyclic data (all real WoWs pickles) it walks once and
-    /// changes nothing.
-    fn break_cycles(&mut self, value: &mut V) -> Result<()> {
+    /// A depth-first walk with an explicit stack visits each container once,
+    /// by identity. A back-edge inside a mutable container (a list, dict or
+    /// `DictObject` state) becomes a `Value::Weak`, or `None` with
+    /// `replace_recursive_structures`. Acyclic data is walked once and left
+    /// unchanged.
+    fn break_cycles(&self, root: &V) {
+        let replace = self.options.replace_recursive_structures;
         let mut visited: HashSet<*const ()> = HashSet::new();
+        // Containers on the walk's current path; a child among them is a
+        // back-edge.
         let mut path: HashSet<*const ()> = HashSet::new();
-        break_walk(
-            value,
-            self.options.replace_recursive_structures,
-            &mut visited,
-            &mut path,
-            0,
-        )
+
+        let Some(node) = Node::from_value(root) else {
+            return;
+        };
+        visited.insert(node.addr());
+        path.insert(node.addr());
+        let mut stack = vec![(node, 0)];
+
+        while let Some((node, idx)) = stack.last_mut() {
+            match next_unvisited_child(node, idx, replace, &visited, &path) {
+                Some(child) => {
+                    visited.insert(child.addr());
+                    path.insert(child.addr());
+                    stack.push((child, 0));
+                }
+                None => {
+                    let addr = node.addr();
+                    stack.pop();
+                    path.remove(&addr);
+                }
+            }
+        }
     }
 }
 
-/// Recursion ceiling for the cycle-breaker, well above any real pickle nesting;
-/// exceeding it returns a clean error instead of overflowing the stack.
-const MAX_CYCLE_DEPTH: usize = 100_000;
+/// Advance `idx` past `node`'s children, breaking back-edges, until a child
+/// container that has not been visited; return it, or `None` at the end.
+/// One borrow of `node` covers the whole scan.
+fn next_unvisited_child(
+    node: &Node,
+    idx: &mut usize,
+    replace: bool,
+    visited: &HashSet<*const ()>,
+    path: &HashSet<*const ()>,
+) -> Option<Node> {
+    match node {
+        Node::List(s) => {
+            let mut list = s.inner_mut();
+            scan_slots(list.iter_mut().skip(*idx), idx, replace, visited, path)
+        }
+        Node::Dict(s) => {
+            let mut dict = s.inner_mut();
+            scan_slots(dict.values_mut_from(*idx), idx, replace, visited, path)
+        }
+        Node::Object(s) => {
+            let mut object = s.inner_mut();
+            let dict = object
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<DictObject>())?;
+            scan_slots(dict.state_mut().values_mut_from(*idx), idx, replace, visited, path)
+        }
+        // A tuple cannot have a back-edge slot replaced, but nested mutable
+        // containers can still break their cycles.
+        Node::Tuple(s) => {
+            for child in s.inner().iter().skip(*idx) {
+                *idx += 1;
+                let Some(addr) = container_addr(child) else {
+                    continue;
+                };
+                if path.contains(&addr) || visited.contains(&addr) {
+                    continue;
+                }
+                if let Some(child) = Node::from_value(child) {
+                    return Some(child);
+                }
+            }
+            None
+        }
+    }
+}
 
-/// Identity of a shared container, or `None` for a leaf value.
-fn container_ptr(v: &V) -> Option<*const ()> {
-    use std::rc::Rc;
-    match v {
-        V::List(s) => Some(s.rc_ptr() as *const ()),
-        V::Dict(s) => Some(s.rc_ptr() as *const ()),
-        V::Set(s) => Some(s.rc_ptr() as *const ()),
-        V::Object(s) => Some(s.rc_ptr() as *const ()),
-        V::Tuple(s) => Some(Rc::as_ptr(s.rc_ref()) as *const ()),
-        V::FrozenSet(s) => Some(Rc::as_ptr(s.rc_ref()) as *const ()),
+fn scan_slots<'a>(
+    slots: impl Iterator<Item = &'a mut V>,
+    idx: &mut usize,
+    replace: bool,
+    visited: &HashSet<*const ()>,
+    path: &HashSet<*const ()>,
+) -> Option<Node> {
+    for slot in slots {
+        *idx += 1;
+        let Some(addr) = container_addr(slot) else {
+            continue;
+        };
+        if path.contains(&addr) {
+            *slot = if replace {
+                V::None
+            } else {
+                downgrade_value(slot).map_or(V::None, V::Weak)
+            };
+            continue;
+        }
+        if visited.contains(&addr) {
+            continue;
+        }
+        if let Some(child) = Node::from_value(slot) {
+            return Some(child);
+        }
+    }
+
+    None
+}
+
+/// Identity of a container that can be on a cycle, or `None`. Sets and
+/// frozensets hold only hashable values, so they never are.
+fn container_addr(value: &V) -> Option<*const ()> {
+    match value {
+        V::List(s) => Some(s.addr()),
+        V::Tuple(s) => Some(s.addr()),
+        V::Dict(s) => Some(s.addr()),
+        V::Object(s) => Some(s.addr()),
         _ => None,
     }
-}
-
-/// Replace a back-edge slot with a `Weak` (or `None`), or recurse into a
-/// non-back-edge child container.
-fn fix_or_recurse(
-    slot: &mut V,
-    replace: bool,
-    visited: &mut HashSet<*const ()>,
-    path: &mut HashSet<*const ()>,
-    depth: usize,
-) -> Result<()> {
-    let Some(cptr) = container_ptr(slot) else {
-        return Ok(());
-    };
-    if path.contains(&cptr) {
-        *slot = if replace {
-            V::None
-        } else {
-            crate::value::downgrade_value(slot)
-                .map(V::Weak)
-                .unwrap_or(V::None)
-        };
-        Ok(())
-    } else {
-        break_walk(slot, replace, visited, path, depth)
-    }
-}
-
-fn break_walk(
-    v: &V,
-    replace: bool,
-    visited: &mut HashSet<*const ()>,
-    path: &mut HashSet<*const ()>,
-    depth: usize,
-) -> Result<()> {
-    let Some(ptr) = container_ptr(v) else {
-        return Ok(());
-    };
-    if depth > MAX_CYCLE_DEPTH {
-        return Err(Error::Syntax(ErrorCode::Recursive));
-    }
-    if !visited.insert(ptr) {
-        return Ok(());
-    }
-    path.insert(ptr);
-    match v {
-        V::List(s) => {
-            for slot in s.inner_mut().iter_mut() {
-                fix_or_recurse(slot, replace, visited, path, depth + 1)?;
-            }
-        }
-        V::Dict(s) => {
-            for slot in s.inner_mut().values_mut() {
-                fix_or_recurse(slot, replace, visited, path, depth + 1)?;
-            }
-        }
-        // Tuples are immutable: we cannot replace a direct back-edge slot, but we
-        // still recurse to break cycles in nested mutable containers.
-        V::Tuple(s) => {
-            for child in s.inner().iter() {
-                if let Some(cptr) = container_ptr(child)
-                    && !path.contains(&cptr)
-                {
-                    break_walk(child, replace, visited, path, depth + 1)?;
-                }
-            }
-        }
-        // Object state (DictObject) is mutated in place so a direct back-edge
-        // into it is also broken to a `Weak`, leaving no strong cycle. Custom
-        // objects (no mutable-any) are not traversed.
-        V::Object(s) => {
-            let mut inner = s.inner_mut();
-            if let Some(dict_obj) = inner
-                .as_any_mut()
-                .and_then(|a| a.downcast_mut::<DictObject>())
-            {
-                for slot in dict_obj.state_mut().values_mut() {
-                    fix_or_recurse(slot, replace, visited, path, depth + 1)?;
-                }
-            }
-        }
-        // Sets/frozensets hold only hashable (immutable) elements.
-        _ => {}
-    }
-    path.remove(&ptr);
-    Ok(())
 }
 
 impl<'de: 'a, 'a, R: Read> de::Deserializer<'de> for &'a mut Deserializer<R> {

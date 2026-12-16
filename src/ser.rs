@@ -18,13 +18,18 @@ use serde::ser::SerializeMap;
 use serde::ser::SerializeSeq;
 use serde::ser::SerializeTuple;
 use std::collections::BTreeSet;
+use std::collections::btree_set;
 use std::io;
 
 use super::consts::*;
 use super::error::Error;
 use super::error::Result;
+use super::value::Dict;
 use super::value::HashableValue;
+use super::value::Shared;
+use super::value::SharedFrozen;
 use super::value::Value;
+use crate::object::ReduceResult;
 
 /// Supported pickle protocols for writing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -103,66 +108,245 @@ impl<W: io::Write> Serializer<W> {
     }
 
     fn serialize_hashable_value(&mut self, value: &HashableValue) -> Result<()> {
+        let stack = self.begin_hashable(value)?.into_iter().collect();
+        self.write_hashables(stack)
+    }
+
+    /// Write hashable containers with an explicit stack, so deep values do
+    /// not recurse.
+    fn write_hashables<'a>(&mut self, mut stack: Vec<HashableFrame<'a>>) -> Result<()> {
+        while let Some(frame) = stack.last_mut() {
+            let item = match frame {
+                HashableFrame::Tuple(items, idx) => {
+                    let Some(item) = items.get(*idx) else {
+                        self.write_opcode(tuple_close(items.len()))?;
+                        stack.pop();
+                        continue;
+                    };
+                    *idx += 1;
+                    item
+                }
+                HashableFrame::Set(items, count) => {
+                    let Some(item) = items.next() else {
+                        self.write_opcode(Opcode::Appends)?;
+                        self.write_opcode(Opcode::Tuple1)?;
+                        self.write_opcode(Opcode::Reduce)?;
+                        stack.pop();
+                        continue;
+                    };
+                    if *count % 1000 == 999 {
+                        self.write_opcode(Opcode::Appends)?;
+                        self.write_opcode(Opcode::Mark)?;
+                    }
+                    *count += 1;
+                    item
+                }
+            };
+            stack.extend(self.begin_hashable(item)?);
+        }
+
+        Ok(())
+    }
+
+    /// Write a scalar, or the opening of a container and return its frame.
+    fn begin_hashable<'a>(&mut self, value: &'a HashableValue) -> Result<Option<HashableFrame<'a>>> {
         use serde::Serializer;
-        match *value {
-            HashableValue::None => self.serialize_unit(),
-            HashableValue::Bool(b) => self.serialize_bool(b),
-            HashableValue::I64(i) => self.serialize_i64(i),
-            HashableValue::F64(f) => self.serialize_f64(f),
-            HashableValue::Bytes(ref b) => self.serialize_bytes(b.inner()),
-            HashableValue::String(ref s) => self.serialize_str(s.inner()),
-            HashableValue::Int(ref i) => self.serialize_bigint(i),
-            HashableValue::FrozenSet(ref s) => self.serialize_set(s.inner(), b"frozenset"),
-            HashableValue::Tuple(ref t) => {
-                self.serialize_tuplevalue(t.inner(), |slf, v| slf.serialize_hashable_value(v))
+        match value {
+            HashableValue::None => self.serialize_unit()?,
+            HashableValue::Bool(b) => self.serialize_bool(*b)?,
+            HashableValue::I64(i) => self.serialize_i64(*i)?,
+            HashableValue::F64(f) => self.serialize_f64(*f)?,
+            HashableValue::Bytes(b) => self.serialize_bytes(b.inner())?,
+            HashableValue::String(s) => self.serialize_str(s.inner())?,
+            HashableValue::Int(i) => self.serialize_bigint(i)?,
+            HashableValue::FrozenSet(s) => {
+                self.write_set_header(b"frozenset")?;
+                return Ok(Some(HashableFrame::Set(s.inner().iter(), 0)));
             }
+            HashableValue::Tuple(t) => {
+                let items = t.inner().as_slice();
+                if !self.open_tuple(items.len())? {
+                    return Ok(None);
+                }
+                return Ok(Some(HashableFrame::Tuple(items, 0)));
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Write a value with an explicit stack, so deep values do not recurse.
+    fn serialize_value(&mut self, value: &Value) -> Result<()> {
+        let mut stack: Vec<ValueFrame> = self.begin_value(value)?.into_iter().collect();
+        while let Some(frame) = stack.last_mut() {
+            match self.step(frame)? {
+                WriteStep::Descend(child) => stack.extend(child),
+                WriteStep::Finished => {
+                    stack.pop();
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Write a scalar, or the opening of a container and return its frame.
+    fn begin_value(&mut self, value: &Value) -> Result<Option<ValueFrame>> {
+        use serde::Serializer;
+        match value {
+            Value::None => self.serialize_unit()?,
+            Value::Bool(b) => self.serialize_bool(*b)?,
+            Value::I64(i) => self.serialize_i64(*i)?,
+            Value::F64(f) => self.serialize_f64(*f)?,
+            Value::Bytes(b) => self.serialize_bytes(b.inner())?,
+            Value::String(s) => self.serialize_str(s.inner())?,
+            Value::Int(i) => self.serialize_bigint(i)?,
+            Value::List(l) => {
+                self.write_opcode(Opcode::EmptyList)?;
+                return Ok(Some(ValueFrame::List(l.clone(), 0)));
+            }
+            Value::Dict(d) => {
+                self.write_opcode(Opcode::EmptyDict)?;
+                self.write_opcode(Opcode::Mark)?;
+                return Ok(Some(ValueFrame::Dict(d.clone(), 0)));
+            }
+            Value::Tuple(t) => {
+                if !self.open_tuple(t.inner().len())? {
+                    return Ok(None);
+                }
+                return Ok(Some(ValueFrame::Tuple(t.clone(), 0)));
+            }
+            Value::Set(s) => self.serialize_set(&s.inner(), b"set")?,
+            Value::FrozenSet(s) => self.serialize_set(s.inner(), b"frozenset")?,
+            Value::Object(o) => {
+                let reduce = o.inner().__reduce__();
+                self.write_opcode(Opcode::Global)?;
+                self.writer.write_all(reduce.module.as_bytes())?;
+                self.writer.write_all(b"\n")?;
+                self.writer.write_all(reduce.class.as_bytes())?;
+                self.writer.write_all(b"\n")?;
+                return Ok(Some(ValueFrame::Object(Box::new(reduce), ObjectPart::Args)));
+            }
+            // A recursive back-edge has no finite serialization; emit None
+            // rather than following `upgrade()` (which would recurse forever).
+            Value::Weak(_) => self.serialize_unit()?,
+        }
+
+        Ok(None)
+    }
+
+    /// Write the next part of a container: its next child, or its end.
+    fn step(&mut self, frame: &mut ValueFrame) -> Result<WriteStep> {
+        match frame {
+            ValueFrame::List(list, idx) => {
+                let list = list.inner();
+                if *idx > 0 && (*idx % 1000 == 0 || *idx == list.len()) {
+                    self.write_opcode(Opcode::Appends)?;
+                }
+                let Some(item) = list.get(*idx) else {
+                    return Ok(WriteStep::Finished);
+                };
+                if *idx % 1000 == 0 {
+                    self.write_opcode(Opcode::Mark)?;
+                }
+                *idx += 1;
+                self.begin_value(item).map(WriteStep::Descend)
+            }
+            ValueFrame::Tuple(tuple, idx) => {
+                let items = tuple.inner();
+                let Some(item) = items.get(*idx) else {
+                    self.write_opcode(tuple_close(items.len()))?;
+                    return Ok(WriteStep::Finished);
+                };
+                *idx += 1;
+                self.begin_value(item).map(WriteStep::Descend)
+            }
+            ValueFrame::Dict(dict, idx) => {
+                let dict = dict.inner();
+                let Some((key, value)) = dict.as_slice().get(*idx) else {
+                    self.write_opcode(Opcode::SetItems)?;
+                    return Ok(WriteStep::Finished);
+                };
+                if *idx % 1000 == 999 {
+                    self.write_opcode(Opcode::SetItems)?;
+                    self.write_opcode(Opcode::Mark)?;
+                }
+                *idx += 1;
+                self.serialize_hashable_value(key)?;
+                self.begin_value(value).map(WriteStep::Descend)
+            }
+            ValueFrame::Object(reduce, part) => self.step_object(reduce, part),
         }
     }
 
-    fn serialize_value(&mut self, value: &Value) -> Result<()> {
-        use serde::Serializer;
-        match *value {
-            Value::None => self.serialize_unit(),
-            Value::Bool(b) => self.serialize_bool(b),
-            Value::I64(i) => self.serialize_i64(i),
-            Value::F64(f) => self.serialize_f64(f),
-            Value::Bytes(ref b) => self.serialize_bytes(b.inner()),
-            Value::String(ref s) => self.serialize_str(s.inner()),
-            Value::List(ref l) => {
-                self.write_opcode(Opcode::EmptyList)?;
-                for chunk in l.inner().chunks(1000) {
+    /// Emit an object as GLOBAL, args and NEWOBJ, then APPENDS for list
+    /// items, SETITEMS for dict items, and BUILD for state, each if present.
+    fn step_object(&mut self, reduce: &ReduceResult, part: &mut ObjectPart) -> Result<WriteStep> {
+        let list_items = reduce.list_items.as_deref().unwrap_or_default();
+        let dict_items = reduce.dict_items.as_deref().unwrap_or_default();
+        match *part {
+            ObjectPart::Args => {
+                *part = ObjectPart::NewObj;
+                return self.begin_value(&reduce.args).map(WriteStep::Descend);
+            }
+            ObjectPart::NewObj => {
+                self.write_opcode(Opcode::NewObj)?;
+                if !list_items.is_empty() {
                     self.write_opcode(Opcode::Mark)?;
-                    for item in chunk {
-                        self.serialize_value(item)?;
-                    }
+                }
+                *part = ObjectPart::ListItems(0);
+            }
+            ObjectPart::ListItems(idx) => {
+                if let Some(item) = list_items.get(idx) {
+                    *part = ObjectPart::ListItems(idx + 1);
+                    return self.begin_value(item).map(WriteStep::Descend);
+                }
+                if !list_items.is_empty() {
                     self.write_opcode(Opcode::Appends)?;
                 }
-                Ok(())
-            }
-            Value::Dict(ref d) => {
-                self.write_opcode(Opcode::EmptyDict)?;
-                self.write_opcode(Opcode::Mark)?;
-                for (n, (key, value)) in d.inner().iter().enumerate() {
-                    if n % 1000 == 999 {
-                        self.write_opcode(Opcode::SetItems)?;
-                        self.write_opcode(Opcode::Mark)?;
-                    }
-                    self.serialize_hashable_value(key)?;
-                    self.serialize_value(value)?;
+                if !dict_items.is_empty() {
+                    self.write_opcode(Opcode::Mark)?;
                 }
-                self.write_opcode(Opcode::SetItems)?;
-                Ok(())
+                *part = ObjectPart::DictItems(0);
             }
-            Value::Int(ref i) => self.serialize_bigint(i),
-            Value::Tuple(ref t) => {
-                self.serialize_tuplevalue(t.inner(), |slf, v| slf.serialize_value(v))
+            ObjectPart::DictItems(idx) => {
+                if let Some((key, value)) = dict_items.get(idx) {
+                    *part = ObjectPart::DictItems(idx + 1);
+                    self.serialize_hashable_value(key)?;
+                    return self.begin_value(value).map(WriteStep::Descend);
+                }
+                if !dict_items.is_empty() {
+                    self.write_opcode(Opcode::SetItems)?;
+                }
+                *part = ObjectPart::Build;
+                if let Some(state) = &reduce.state {
+                    return self.begin_value(state).map(WriteStep::Descend);
+                }
             }
-            Value::Set(ref s) => self.serialize_set(&s.inner(), b"set"),
-            Value::FrozenSet(ref s) => self.serialize_set(s.inner(), b"frozenset"),
-            Value::Object(ref o) => self.serialize_object(o.inner().as_ref()),
-            // A recursive back-edge has no finite serialization; emit None
-            // rather than following `upgrade()` (which would recurse forever).
-            Value::Weak(_) => self.serialize_unit(),
+            ObjectPart::Build => {
+                if reduce.state.is_some() {
+                    self.write_opcode(Opcode::Build)?;
+                }
+                return Ok(WriteStep::Finished);
+            }
+        }
+
+        Ok(WriteStep::Descend(None))
+    }
+
+    /// Open a tuple of `len` items. Returns false for an empty tuple, which
+    /// is complete once opened.
+    fn open_tuple(&mut self, len: usize) -> Result<bool> {
+        match len {
+            0 => {
+                self.write_opcode(Opcode::EmptyTuple)?;
+                Ok(false)
+            }
+            1..=3 => Ok(true),
+            _ => {
+                self.write_opcode(Opcode::Mark)?;
+                Ok(true)
+            }
         }
     }
 
@@ -195,35 +379,7 @@ impl<W: io::Write> Serializer<W> {
         self.writer.write_all(&bytes).map_err(From::from)
     }
 
-    fn serialize_tuplevalue<T, F>(&mut self, t: &[T], f: F) -> Result<()>
-    where
-        F: Fn(&mut Self, &T) -> Result<()>,
-    {
-        if t.is_empty() {
-            self.write_opcode(Opcode::EmptyTuple)
-        } else if t.len() == 1 {
-            f(self, &t[0])?;
-            self.write_opcode(Opcode::Tuple1)
-        } else if t.len() == 2 {
-            f(self, &t[0])?;
-            f(self, &t[1])?;
-            self.write_opcode(Opcode::Tuple2)
-        } else if t.len() == 3 {
-            f(self, &t[0])?;
-            f(self, &t[1])?;
-            f(self, &t[2])?;
-            self.write_opcode(Opcode::Tuple3)
-        } else {
-            self.write_opcode(Opcode::Mark)?;
-            for item in t.iter() {
-                f(self, item)?;
-            }
-            self.write_opcode(Opcode::Tuple)?;
-            Ok(())
-        }
-    }
-
-    fn serialize_set(&mut self, items: &BTreeSet<HashableValue>, name: &[u8]) -> Result<()> {
+    fn write_set_header(&mut self, name: &[u8]) -> Result<()> {
         self.write_opcode(Opcode::Global)?;
         if self.options.proto == PickleProto::V3 {
             self.writer.write_all(b"builtins\n")?;
@@ -233,64 +389,54 @@ impl<W: io::Write> Serializer<W> {
         self.writer.write_all(name)?;
         self.writer.write_all(b"\n")?;
         self.write_opcode(Opcode::EmptyList)?;
-        self.write_opcode(Opcode::Mark)?;
-        for (n, item) in items.iter().enumerate() {
-            if n % 1000 == 999 {
-                self.write_opcode(Opcode::Appends)?;
-                self.write_opcode(Opcode::Mark)?;
-            }
-            self.serialize_hashable_value(item)?;
-        }
-        self.write_opcode(Opcode::Appends)?;
-        self.write_opcode(Opcode::Tuple1)?;
-        self.write_opcode(Opcode::Reduce)
+        self.write_opcode(Opcode::Mark)
     }
 
-    fn serialize_object(&mut self, obj: &dyn crate::object::PickleObject) -> Result<()> {
-        let reduce = obj.__reduce__();
-
-        // Emit: GLOBAL module\nclass\n
-        self.write_opcode(Opcode::Global)?;
-        self.writer.write_all(reduce.module.as_bytes())?;
-        self.writer.write_all(b"\n")?;
-        self.writer.write_all(reduce.class.as_bytes())?;
-        self.writer.write_all(b"\n")?;
-
-        // Emit args + NEWOBJ
-        self.serialize_value(&reduce.args)?;
-        self.write_opcode(Opcode::NewObj)?;
-
-        // Emit list items via APPENDS
-        if let Some(ref items) = reduce.list_items
-            && !items.is_empty()
-        {
-            self.write_opcode(Opcode::Mark)?;
-            for item in items {
-                self.serialize_value(item)?;
-            }
-            self.write_opcode(Opcode::Appends)?;
-        }
-
-        // Emit dict items via SETITEMS
-        if let Some(ref items) = reduce.dict_items
-            && !items.is_empty()
-        {
-            self.write_opcode(Opcode::Mark)?;
-            for (key, value) in items {
-                self.serialize_hashable_value(key)?;
-                self.serialize_value(value)?;
-            }
-            self.write_opcode(Opcode::SetItems)?;
-        }
-
-        // Emit state + BUILD
-        if let Some(ref state) = reduce.state {
-            self.serialize_value(state)?;
-            self.write_opcode(Opcode::Build)?;
-        }
-
-        Ok(())
+    fn serialize_set(&mut self, items: &BTreeSet<HashableValue>, name: &[u8]) -> Result<()> {
+        self.write_set_header(name)?;
+        self.write_hashables(vec![HashableFrame::Set(items.iter(), 0)])
     }
+}
+
+/// The opcode that closes a tuple of `len` items.
+fn tuple_close(len: usize) -> Opcode {
+    match len {
+        1 => Opcode::Tuple1,
+        2 => Opcode::Tuple2,
+        3 => Opcode::Tuple3,
+        _ => Opcode::Tuple,
+    }
+}
+
+/// A hashable container being written: its items and how many were written.
+enum HashableFrame<'a> {
+    Tuple(&'a [HashableValue], usize),
+    Set(btree_set::Iter<'a, HashableValue>, usize),
+}
+
+/// A container being written, holding its own reference so the writer's
+/// stack does not borrow the value.
+enum ValueFrame {
+    List(Shared<Vec<Value>>, usize),
+    Tuple(SharedFrozen<Vec<Value>>, usize),
+    Dict(Shared<Dict>, usize),
+    Object(Box<ReduceResult>, ObjectPart),
+}
+
+/// The next part of an object's `__reduce__` result to write.
+#[derive(Clone, Copy)]
+enum ObjectPart {
+    Args,
+    NewObj,
+    ListItems(usize),
+    DictItems(usize),
+    Build,
+}
+
+enum WriteStep {
+    // A child to write before the frame continues, if it is a container.
+    Descend(Option<ValueFrame>),
+    Finished,
 }
 
 pub struct Compound<'a, W: io::Write + 'a> {
