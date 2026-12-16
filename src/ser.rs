@@ -33,6 +33,7 @@ use crate::object::ReduceResult;
 
 /// Supported pickle protocols for writing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum PickleProto {
     V2,
     #[default]

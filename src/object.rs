@@ -119,6 +119,7 @@ pub trait PickleObject: fmt::Debug + fmt::Display {
 
 /// Context passed to the `ObjectFactory` when a class instance is being constructed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct ObjectConstructionInfo<'a> {
     /// Python module name (e.g. `"__main__"`, `"copy_reg"`).
     pub module: &'a str,

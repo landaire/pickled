@@ -257,6 +257,8 @@ impl ValueStats {
             }
             // Recursive back-edge: do not follow (would re-enter the cycle).
             Value::Weak(_) => {}
+            // Variants added in later versions are not counted.
+            _ => {}
         }
     }
 
@@ -329,6 +331,7 @@ impl ValueStats {
                     self.walk_hashable(item);
                 }
             }
+            _ => {}
         }
     }
 

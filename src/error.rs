@@ -14,6 +14,7 @@ use std::io;
 use std::result;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum ErrorCode {
     /// Unsupported opcode
     Unsupported(char),
@@ -84,6 +85,7 @@ impl fmt::Display for ErrorCode {
 /// This type represents all possible errors that can occur when serializing or
 /// deserializing a value.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// Some IO error occurred when serializing or deserializing a value.
     Io(io::Error),

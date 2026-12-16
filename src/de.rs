@@ -393,6 +393,7 @@ const MEMO_DENSE_SLACK: usize = 4096;
 /// A dict entry or set item dropped by
 /// [`DeOptions::drop_unhashable_keys`] because its key was not hashable.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct DroppedEntry {
     /// The dict, set, frozenset or object the entry was meant for.
     pub container: value::Value,

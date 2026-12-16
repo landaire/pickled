@@ -706,6 +706,7 @@ impl fmt::Debug for Dict {
 /// all integers are long integers, so all are pickled as such.  While decoding,
 /// we simply put all integers that fit into an i64, and use `BigInt` for the
 /// rest.
+#[non_exhaustive]
 pub enum Value {
     /// None
     None,
@@ -744,6 +745,7 @@ pub enum Value {
 /// (`List`, `Dict`, `Object`) can participate in a cycle; immutable values and
 /// sets cannot reference themselves.
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum WeakValue {
     List(std::rc::Weak<RefCell<Vec<Value>>>, u64),
     Dict(std::rc::Weak<RefCell<Dict>>, u64),
@@ -958,6 +960,7 @@ variant_accessors!(Value {
 /// into these B-trees, we implement a consistent ordering between all
 /// the possible types (see below).
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum HashableValue {
     /// None
     None,
