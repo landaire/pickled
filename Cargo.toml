@@ -8,6 +8,7 @@ repository = "https://github.com/landaire/pickled"
 documentation = "http://docs.rs/pickled"
 keywords = ["pickle", "python", "serde", "serialization"]
 edition = "2024"
+rust-version = "1.88"
 
 [dependencies]
 serde = { version = "1.0.230", features = ["rc"] }

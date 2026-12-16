@@ -9,7 +9,7 @@ jobs:
     strategy:
       matrix:
         toolchain:
-          - 1.41.1
+          - "1.88"
           - stable
           # - nightly
     steps:
