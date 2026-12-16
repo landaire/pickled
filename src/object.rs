@@ -3,6 +3,7 @@
 use std::any::Any;
 use std::cmp::Ordering;
 use std::fmt;
+use std::rc::Rc;
 
 use crate::error::Error;
 use crate::error::ErrorCode;
@@ -61,8 +62,13 @@ pub trait PickleObject: fmt::Debug + fmt::Display {
     /// `__setitem__`: called by SETITEM/SETITEMS opcodes.
     ///
     /// In CPython, both opcodes use `PyObject_SetItem(dict, key, value)` which
-    /// dispatches to `__setitem__` if present on the object.
-    fn __setitem__(&mut self, _key: Value, _value: Value) {}
+    /// dispatches to `__setitem__` if present on the object. The deserializer
+    /// only passes hashable keys; unhashable ones fail decoding or, with
+    /// [`DeOptions::drop_unhashable_keys`](crate::DeOptions::drop_unhashable_keys),
+    /// are dropped before reaching this method. An error fails decoding.
+    fn __setitem__(&mut self, _key: Value, _value: Value) -> Result<(), Error> {
+        Ok(())
+    }
 
     /// `__hash__`: convert to a hashable representation for use as a dict key
     /// or set member. Return Err if this object is not hashable.
@@ -121,7 +127,7 @@ pub struct ObjectConstructionInfo<'a> {
 ///
 /// Called when a class instance is being constructed (NEWOBJ, Reduce, etc.).
 /// Return `Some` to provide a custom object, `None` to fall back to `DictObject`.
-pub type ObjectFactory = Box<dyn Fn(ObjectConstructionInfo<'_>) -> Option<Box<dyn PickleObject>>>;
+pub type ObjectFactory = Rc<dyn Fn(ObjectConstructionInfo<'_>) -> Option<Box<dyn PickleObject>>>;
 
 /// Default implementation of `PickleObject` that stores state as a dictionary.
 /// Used as the fallback when no custom `ObjectFactory` is provided.
@@ -187,12 +193,18 @@ impl fmt::Display for DictObject {
 impl PickleObject for DictObject {
     fn __setstate__(&mut self, state: Value) {
         // CPython BUILD logic:
-        // 1. If state is a 2-tuple, split into (dict_state, slot_state)
+        // 1. A (dict_state, slot_state) 2-tuple is split
         // 2. Update __dict__ with dict_state
         // 3. Use setattr for slot_state entries
-        // Since DictObject has no real slots, both go into self.state.
+        // Since DictObject has no real slots, both go into self.state. Any
+        // other state is meant for a custom __setstate__ and is kept whole.
         let (dict_state, slot_state) = match &state {
-            Value::Tuple(t) if t.inner().len() == 2 => {
+            Value::Tuple(t)
+                if matches!(
+                    t.inner().as_slice(),
+                    [Value::Dict(_) | Value::None, Value::Dict(_) | Value::None]
+                ) =>
+            {
                 let inner = t.inner();
                 (inner[0].clone(), Some(inner[1].clone()))
             }
@@ -231,10 +243,10 @@ impl PickleObject for DictObject {
         }
     }
 
-    fn __setitem__(&mut self, key: Value, value: Value) {
-        if let Ok(hk) = key.into_hashable() {
-            self.state.insert(hk, value);
-        }
+    fn __setitem__(&mut self, key: Value, value: Value) -> Result<(), Error> {
+        self.state.insert(key.into_hashable()?, value);
+
+        Ok(())
     }
 
     fn __hash__(&self) -> Result<HashableValue, Error> {

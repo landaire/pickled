@@ -13,7 +13,7 @@ use std::fmt;
 use std::io;
 use std::result;
 
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ErrorCode {
     /// Unsupported opcode
     Unsupported(char),

@@ -77,6 +77,7 @@ pub use self::ser::value_to_writer;
 
 pub use self::de::DeOptions;
 pub use self::de::Deserializer;
+pub use self::de::DroppedEntry;
 pub use self::de::from_iter;
 pub use self::de::from_reader;
 pub use self::de::from_slice;

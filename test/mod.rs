@@ -494,6 +494,39 @@ mod value_tests {
     }
 
     #[test]
+    fn recursive_serde_decode_stops_at_back_edge() {
+        // Typed decoding of `[([<back-edge>],)]` must not follow the back-edge.
+        for proto in &[0, 1, 2, 3, 4, 5] {
+            let data = std::fs::read(format!("test/data/test_recursive_proto{proto}.pickle")).unwrap();
+            let value: serde_json::Value = from_slice(&data, Default::default())
+                .unwrap_or_else(|e| panic!("proto {proto}: {e:?}"));
+            assert_eq!(value, serde_json::json!([[[null]]]), "proto {proto}");
+        }
+    }
+
+    #[test]
+    fn stream_state_does_not_carry_between_pickles() {
+        // An unresolved global, then the tuple (1, 2) twice, on one stream.
+        let global = b"\x80\x02cmymod\nMyClass\n.";
+        let tuple = b"\x80\x02K\x01K\x02\x86.";
+        let stream = [&global[..], tuple, tuple].concat();
+        let mut de = Deserializer::new(stream.as_slice(), DeOptions::new());
+        assert!(de.deserialize_value().is_err());
+        de.reset_memo();
+        let first = de.deserialize_value().expect("error must not leak into the next pickle");
+        de.reset_memo();
+        let second = de.deserialize_value().unwrap();
+        de.end().unwrap();
+        assert_eq!(first, second);
+        let first = first.tuple_ref().expect("tuple");
+        assert_eq!(
+            std::rc::Rc::strong_count(first.rc_ref()),
+            1,
+            "reset_memo must release cached values of earlier pickles"
+        );
+    }
+
+    #[test]
     fn huge_memo_id_does_not_allocate_up_to_it() {
         // NONE, LONG_BINPUT 0x7fffffff, STOP. Growing a dense memo to that id
         // needs tens of GiB; the entry must be stored without doing so.
@@ -548,6 +581,10 @@ mod value_tests {
         assert!(
             value_from_slice(data, DeOptions::new().replace_unresolved_globals()).is_ok(),
             "replace_unresolved_globals should permit it"
+        );
+        assert!(
+            from_slice::<serde_json::Value>(data, Default::default()).is_err(),
+            "typed decoding must error on it too"
         );
     }
 
@@ -935,7 +972,7 @@ mod value_tests {
             }
         }
 
-        let factory: crate::ObjectFactory = Box::new(|info: ObjectConstructionInfo| {
+        let factory: crate::ObjectFactory = std::rc::Rc::new(|info: ObjectConstructionInfo| {
             if info.class == "SimpleClass" {
                 Some(Box::new(CustomObj {
                     module: info.module.to_owned(),
@@ -962,7 +999,7 @@ mod value_tests {
         );
 
         // Factory only handles NestedClass; inner SimpleClass falls back to DictObject.
-        let factory2: crate::ObjectFactory = Box::new(|info: ObjectConstructionInfo| {
+        let factory2: crate::ObjectFactory = std::rc::Rc::new(|info: ObjectConstructionInfo| {
             if info.class == "NestedClass" {
                 Some(Box::new(CustomObj {
                     module: info.module.to_owned(),
@@ -1238,6 +1275,100 @@ mod value_tests {
     }
 
     #[test]
+    fn unhashable_keys_error_by_default() {
+        let cases: [&[u8]; 4] = [
+            // {[]: 1} via SETITEMS
+            b"\x80\x02}(]K\x01u.",
+            // {[]: 1} via DICT
+            b"\x80\x02(]K\x01d.",
+            // frozenset([[]]) via FROZENSET
+            b"\x80\x04(]\x91.",
+            // {[]} via ADDITEMS
+            b"\x80\x04\x8f(]\x90.",
+        ];
+        for data in cases {
+            match value_from_slice(data, DeOptions::new()) {
+                Err(Error::Eval(ErrorCode::ValueNotHashable, _)) => {}
+                other => panic!("{data:?}: expected ValueNotHashable, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn unhashable_keys_dropped_and_recorded() {
+        // {[]: 1} followed by a second pickle of 1.
+        let data = b"\x80\x02}(]K\x01u.\x80\x02K\x01.";
+        let mut de = Deserializer::new(&data[..], DeOptions::new().drop_unhashable_keys());
+
+        let value = de.deserialize_value().unwrap();
+        let dict = value.dict_ref().expect("expected dict");
+        assert!(dict.inner().is_empty());
+        let [dropped] = de.dropped_entries() else {
+            panic!("expected one dropped entry: {:?}", de.dropped_entries());
+        };
+        assert_eq!(dropped.key, pyobj!(l = []));
+        assert_eq!(dropped.value, Some(pyobj!(i = 1)));
+        let container = dropped.container.dict_ref().expect("expected dict container");
+        assert!(container.ptr_eq(dict));
+
+        assert_eq!(de.deserialize_value().unwrap(), pyobj!(i = 1));
+        assert!(de.dropped_entries().is_empty());
+    }
+
+    #[test]
+    fn unhashable_set_items_dropped_and_recorded() {
+        let data = b"\x80\x04\x8f(]K\x01\x90.";
+        let mut de = Deserializer::new(&data[..], DeOptions::new().drop_unhashable_keys());
+
+        let value = de.deserialize_value().unwrap();
+        assert_eq!(value, pyobj!(ss = (i = 1)));
+        let [dropped] = de.dropped_entries() else {
+            panic!("expected one dropped entry: {:?}", de.dropped_entries());
+        };
+        assert_eq!(dropped.key, pyobj!(l = []));
+        assert_eq!(dropped.value, None);
+        assert_eq!(dropped.container, value);
+    }
+
+    #[test]
+    fn python3_copyreg_matches_copy_reg() {
+        let py3: &[u8] = b"ccopyreg\n_reconstructor\np0\n(c__main__\nC\np1\ncbuiltins\nobject\np2\nNtp3\nRp4\n(dp5\nVx\np6\nI1\nsb.";
+        let py2 = [b"ccopy_reg".as_slice(), &py3[b"ccopyreg".len()..]].concat();
+        let options = [
+            DeOptions::new(),
+            DeOptions::new().replace_reconstructor_objects_structures(),
+        ];
+        for opts in options {
+            let a = value_from_slice(py3, opts.clone());
+            let b = value_from_slice(&py2, opts.clone());
+            match (a, b) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b, "{opts:?}"),
+                (Err(Error::Eval(a, _)), Err(Error::Eval(b, _)))
+                | (Err(Error::Syntax(a)), Err(Error::Syntax(b))) => assert_eq!(a, b, "{opts:?}"),
+                (a, b) => panic!("{opts:?}: {a:?} != {b:?}"),
+            }
+        }
+
+        let replaced = DeOptions::new().replace_reconstructor_objects_structures();
+        let value = value_from_slice(py3, replaced).unwrap();
+        assert!(value.object_ref().is_some(), "{value:?}");
+    }
+
+    #[test]
+    fn non_dict_tuple_state_kept_whole() {
+        let mut obj = DictObject::new("m".into(), "C".into());
+        let state = Value::Tuple(vec![Value::I64(1), Value::I64(2)].into());
+        obj.__setstate__(state.clone());
+        assert_eq!(obj.state().get(&hpyobj!(s = "__state__")), Some(&state));
+
+        let mut obj = DictObject::new("m".into(), "C".into());
+        obj.__setstate__(pyobj!(t = (d = {s = "a" => i = 1}, d = {s = "b" => i = 2})));
+        assert_eq!(obj.state().get(&hpyobj!(s = "a")), Some(&pyobj!(i = 1)));
+        assert_eq!(obj.state().get(&hpyobj!(s = "b")), Some(&pyobj!(i = 2)));
+        assert_eq!(obj.state().get(&hpyobj!(s = "__state__")), None);
+    }
+
+    #[test]
     fn serde_bigint_beyond_i128_errors() {
         let value = Value::Int(Box::new(BigInt::from(1) << 200));
         assert!(serde_json::to_string(&value).is_err());
@@ -1260,5 +1391,75 @@ mod value_tests {
         let bytes = to_vec(&value, SerOptions::new()).unwrap();
         let decoded = value_from_slice(&bytes, DeOptions::new()).unwrap();
         assert_eq!(decoded, pyobj!(d = {t = (i = 1) => i = 2}));
+    }
+
+    #[test]
+    fn object_setitem_receives_original_key() {
+        use crate::object::ObjectConstructionInfo;
+        use std::any::Any;
+
+        #[derive(Clone, Debug, Default)]
+        struct KeyRecorder {
+            keys: Vec<Value>,
+        }
+
+        impl std::fmt::Display for KeyRecorder {
+            fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                write!(f, "<KeyRecorder>")
+            }
+        }
+
+        impl PickleObject for KeyRecorder {
+            fn __setitem__(&mut self, key: Value, _value: Value) -> crate::Result<()> {
+                self.keys.push(key);
+                Ok(())
+            }
+            fn class_info(&self) -> (&str, &str) {
+                ("__main__", "C")
+            }
+            fn __reduce__(&self) -> crate::object::ReduceResult {
+                crate::object::ReduceResult {
+                    module: "__main__".into(),
+                    class: "C".into(),
+                    args: Value::Tuple(vec![].into()),
+                    state: None,
+                    list_items: None,
+                    dict_items: None,
+                }
+            }
+            fn eq_dyn(&self, other: &dyn PickleObject) -> bool {
+                other.as_any().downcast_ref::<Self>().is_some_and(|o| self.keys == o.keys)
+            }
+            fn cmp_dyn(&self, other: &dyn PickleObject) -> std::cmp::Ordering {
+                self.class_info().cmp(&other.class_info())
+            }
+            fn clone_dyn(&self) -> Box<dyn PickleObject> {
+                Box::new(self.clone())
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        let factory: crate::ObjectFactory = std::rc::Rc::new(|info: ObjectConstructionInfo| {
+            (info.class == "C").then(|| Box::new(KeyRecorder::default()) as Box<dyn PickleObject>)
+        });
+        // C() then SETITEMS with a K() instance (a DictObject) as the key.
+        let data = b"\x80\x02c__main__\nC\n)\x81(c__main__\nK\n)\x81K\x01u.";
+        let value = value_from_slice(data, DeOptions::new().object_factory(factory)).unwrap();
+        let object = value.object_ref().expect("object");
+        let object = object.inner();
+        let recorder = object.as_any().downcast_ref::<KeyRecorder>().expect("KeyRecorder");
+        assert_eq!(recorder.keys.len(), 1);
+        let key = recorder.keys[0].object_ref().expect("the key keeps its object form");
+        assert_eq!(key.inner().class_info(), ("__main__", "K"));
+    }
+
+    #[test]
+    fn dict_object_used_as_its_own_key() {
+        // c = C(); c[c] = 1
+        let data = b"\x80\x02c__main__\nC\n)\x81q\x00h\x00K\x01s.";
+        let value = value_from_slice(data, DeOptions::new()).unwrap();
+        assert_eq!(value.object_ref().expect("object").inner().class_info(), ("__main__", "C"));
     }
 }

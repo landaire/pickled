@@ -133,7 +133,7 @@ impl From<value::Value> for Item {
 ///
 /// Unicode opcodes (`BINUNICODE`, `SHORT_BINUNICODE`) are always decoded as
 /// UTF-8 regardless of these settings.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct DeOptions {
     decode_utf8: bool,
     decode_latin1: bool,
@@ -142,6 +142,7 @@ pub struct DeOptions {
     replace_unresolved_globals: bool,
     replace_recursive_structures: bool,
     replace_reconstructor_objects_with_dict: bool,
+    drop_unhashable_keys: bool,
     object_factory: Option<ObjectFactory>,
 }
 
@@ -171,6 +172,7 @@ impl fmt::Debug for DeOptions {
             "replace_reconstructor_objects_with_dict",
             &self.replace_reconstructor_objects_with_dict,
         )
+        .field("drop_unhashable_keys", &self.drop_unhashable_keys)
         .field(
             "object_factory",
             &self.object_factory.as_ref().map(|_| "..."),
@@ -257,6 +259,16 @@ impl DeOptions {
         self
     }
 
+    /// Drop dict entries and set items whose key is not hashable, instead of
+    /// failing with [`ErrorCode::ValueNotHashable`].
+    ///
+    /// Each dropped entry is recorded and available from
+    /// [`Deserializer::dropped_entries`] after decoding.
+    pub fn drop_unhashable_keys(mut self) -> Self {
+        self.drop_unhashable_keys = true;
+        self
+    }
+
     /// Set a custom object factory for constructing Python objects during deserialization.
     ///
     /// The factory receives an `ObjectConstructionInfo` with the module and class name,
@@ -271,6 +283,27 @@ impl DeOptions {
 /// How far past the end of the dense memo an id may land before it is stored
 /// sparsely instead of growing the vec.
 const MEMO_DENSE_SLACK: usize = 4096;
+
+/// A dict entry or set item dropped by
+/// [`DeOptions::drop_unhashable_keys`] because its key was not hashable.
+#[derive(Clone, Debug)]
+pub struct DroppedEntry {
+    /// The dict, set, frozenset or object the entry was meant for.
+    pub container: value::Value,
+    /// The unhashable dict key or set item.
+    pub key: value::Value,
+    /// The dict value, or `None` for a set item.
+    pub value: Option<value::Value>,
+}
+
+/// An unhashable entry whose container is not known yet.
+struct Unhashable {
+    key: V,
+    value: Option<V>,
+}
+
+/// Hashed entries plus the unhashable ones set aside for dropping.
+type Hashed<T> = Result<(T, Vec<Unhashable>)>;
 
 /// Decodes pickle streams into values.
 pub struct Deserializer<R: Read> {
@@ -296,6 +329,7 @@ pub struct Deserializer<R: Read> {
     // Set when an unresolved global was demoted to `None` while building a
     // value. Used to error at the end unless `replace_unresolved_globals`.
     saw_unresolved_global: bool,
+    dropped_entries: Vec<DroppedEntry>,
 }
 
 impl<R: Read> Deserializer<R> {
@@ -314,6 +348,7 @@ impl<R: Read> Deserializer<R> {
             strings_rc: Default::default(),
             tuple_rc: Default::default(),
             saw_unresolved_global: false,
+            dropped_entries: Vec::new(),
         }
     }
 
@@ -370,6 +405,9 @@ impl<R: Read> Deserializer<R> {
         self.memo.clear();
         self.memo_sparse.clear();
         self.memo_count = 0;
+        // The content-dedup caches hold values from earlier pickles alive.
+        self.strings_rc.clear();
+        self.tuple_rc.clear();
     }
 
     fn memo_get(&self, id: MemoId) -> Option<&Item> {
@@ -409,10 +447,21 @@ impl<R: Read> Deserializer<R> {
         }
     }
 
+    /// Entries dropped by [`DeOptions::drop_unhashable_keys`] while decoding
+    /// the most recent value.
+    pub fn dropped_entries(&self) -> &[DroppedEntry] {
+        &self.dropped_entries
+    }
+
     /// Decode a Value from this pickle.  This is different from going through
     /// the generic serde `deserialize`, since it preserves some types that are
     /// not in the serde data model, such as big integers.
     pub fn deserialize_value(&mut self) -> Result<value::Value> {
+        // Leftovers from a malformed or failed earlier pickle on this stream.
+        self.stack.clear();
+        self.stacks.clear();
+        self.saw_unresolved_global = false;
+        self.dropped_entries.clear();
         let mut value = self.parse_value()?;
         if self.saw_unresolved_global && !self.options.replace_unresolved_globals {
             return Err(Error::Syntax(ErrorCode::UnresolvedGlobal));
@@ -446,7 +495,7 @@ impl<R: Read> Deserializer<R> {
     fn get_next_value(&mut self) -> Result<V> {
         match self.value.take() {
             Some(v) => Ok(v),
-            None => self.parse_value(),
+            None => self.deserialize_value(),
         }
     }
 
@@ -485,24 +534,80 @@ impl<R: Read> Deserializer<R> {
         V::List(Shared::new(items))
     }
 
-    /// Build a dict from a flat `[k, v, k, v, ...]` mark, dropping any entry
-    /// whose key is not hashable (matching the old converter).
-    fn dict_from_items(items: Vec<V>) -> V {
-        V::Dict(Shared::new(Dict::from_iter(Self::pairs_from_flat(items))))
-    }
-
     /// Turn a flat `[k, v, k, v, ...]` vec into hashable (key, value) pairs,
-    /// skipping entries whose key is not hashable.
-    fn pairs_from_flat(items: Vec<V>) -> Vec<(HashableValue, V)> {
+    /// setting aside unhashable entries if dropping is enabled.
+    fn pairs_from_flat(&self, items: Vec<V>) -> Hashed<Vec<(HashableValue, V)>> {
         let mut pairs = Vec::with_capacity(items.len() / 2);
+        let mut dropped = Vec::new();
         let mut it = items.into_iter();
         while let Some(k) = it.next() {
             let Some(v) = it.next() else { break };
-            if let Ok(hk) = k.into_hashable() {
-                pairs.push((hk, v));
+            match self.hashable(k)? {
+                Ok(hk) => pairs.push((hk, v)),
+                Err(key) => dropped.push(Unhashable {
+                    key,
+                    value: Some(v),
+                }),
             }
         }
-        pairs
+
+        Ok((pairs, dropped))
+    }
+
+    fn set_from_items(&self, items: Vec<V>) -> Hashed<BTreeSet<HashableValue>> {
+        let mut set = BTreeSet::new();
+        let mut dropped = Vec::new();
+        for item in items {
+            match self.hashable(item)? {
+                Ok(h) => {
+                    set.insert(h);
+                }
+                Err(key) => dropped.push(Unhashable { key, value: None }),
+            }
+        }
+
+        Ok((set, dropped))
+    }
+
+    /// Hash a dict key or set item. `Ok(Err(value))` hands back an unhashable
+    /// value to drop; that only happens with `drop_unhashable_keys`.
+    fn hashable(&self, value: V) -> Result<std::result::Result<HashableValue, V>> {
+        // Scalars always hash; keep a copy of the rest to report if dropped.
+        let kept = match value {
+            V::None
+            | V::Bool(_)
+            | V::I64(_)
+            | V::Int(_)
+            | V::F64(_)
+            | V::Bytes(_)
+            | V::String(_)
+            | V::FrozenSet(_) => None,
+            _ if self.options.drop_unhashable_keys => Some(value.clone()),
+            _ => None,
+        };
+
+        match (value.into_hashable(), kept) {
+            (Ok(h), _) => Ok(Ok(h)),
+            (Err(Error::Syntax(ErrorCode::ValueNotHashable)), Some(kept)) => Ok(Err(kept)),
+            (Err(e), _) => Err(self.positioned(e)),
+        }
+    }
+
+    // Hashing errors carry no position; attach the current one.
+    fn positioned(&self, error: Error) -> Error {
+        match error {
+            Error::Syntax(code) => self.inner_error(code),
+            other => other,
+        }
+    }
+
+    fn record_dropped(&mut self, container: &V, dropped: Vec<Unhashable>) {
+        self.dropped_entries
+            .extend(dropped.into_iter().map(|entry| DroppedEntry {
+                container: container.clone(),
+                key: entry.key,
+                value: entry.value,
+            }));
     }
 
     /// Parse a value from the underlying stream.  This consumes the whole
@@ -748,39 +853,36 @@ impl<R: Read> Deserializer<R> {
                 Opcode::EmptyDict => self.push_val(V::Dict(Shared::new(Dict::new()))),
                 Opcode::Dict => {
                     let items = self.pop_mark_values()?;
-                    self.push_val(Self::dict_from_items(items));
+                    let (pairs, dropped) = self.pairs_from_flat(items)?;
+                    let dict = V::Dict(Shared::new(Dict::from_iter(pairs)));
+                    self.record_dropped(&dict, dropped);
+                    self.push_val(dict);
                 }
                 Opcode::SetItem => {
                     let value_item = self.pop()?;
                     let value = self.demote(value_item);
                     let key_item = self.pop()?;
                     let key = self.demote(key_item);
-                    let pairs = Self::pairs_from_flat(vec![key, value]);
-                    self.modify_dict(pairs)?;
+                    self.modify_dict(vec![key, value])?;
                 }
                 Opcode::SetItems => {
                     let items = self.pop_mark_values()?;
-                    let pairs = Self::pairs_from_flat(items);
-                    self.modify_dict(pairs)?;
+                    self.modify_dict(items)?;
                 }
 
                 // Sets and frozensets
                 Opcode::EmptySet => self.push_val(V::Set(Shared::new(BTreeSet::new()))),
                 Opcode::FrozenSet => {
                     let items = self.pop_mark_values()?;
-                    let set: BTreeSet<HashableValue> = items
-                        .into_iter()
-                        .filter_map(|v| v.into_hashable().ok())
-                        .collect();
-                    self.push_val(V::FrozenSet(SharedFrozen::new(set)));
+                    let (set, dropped) = self.set_from_items(items)?;
+                    let frozenset = V::FrozenSet(SharedFrozen::new(set));
+                    self.record_dropped(&frozenset, dropped);
+                    self.push_val(frozenset);
                 }
                 Opcode::AddItems => {
                     let items = self.pop_mark_values()?;
-                    let hashables: Vec<HashableValue> = items
-                        .into_iter()
-                        .filter_map(|v| v.into_hashable().ok())
-                        .collect();
-                    self.modify_set(hashables)?;
+                    let (set, dropped) = self.set_from_items(items)?;
+                    self.modify_set(set, dropped)?;
                 }
 
                 // Arbitrary module globals, used here for unpickling set and frozenset
@@ -944,46 +1046,77 @@ impl<R: Read> Deserializer<R> {
         }
     }
 
-    // SETITEM/SETITEMS: insert sorted (key, value) pairs into the stack-top dict,
-    // or dispatch to an object's `__setitem__`.
-    fn modify_dict(&mut self, pairs: Vec<(HashableValue, V)>) -> Result<()> {
-        match self.stack.last() {
-            Some(Item::Value(V::Dict(dict))) => {
+    // SETITEM/SETITEMS: insert flat `[k, v, k, v, ...]` items into the
+    // stack-top dict, or dispatch them to an object's `__setitem__`. Keys are
+    // hash-checked first, so objects only see keys a dict would accept, but
+    // they receive the original key rather than its hashed form.
+    fn modify_dict(&mut self, items: Vec<V>) -> Result<()> {
+        let container = match self.stack.last() {
+            Some(Item::Value(container)) => container.clone(),
+            Some(item) => return Self::stack_error("dict", &item.clone(), self.pos),
+            None => return self.error(ErrorCode::StackUnderflow),
+        };
+        let dropped = match &container {
+            V::Dict(dict) => {
+                let (pairs, dropped) = self.pairs_from_flat(items)?;
                 dict.inner_mut().extend_sorted(pairs);
-                Ok(())
+                dropped
             }
-            Some(Item::Value(V::Object(obj))) => {
-                let mut o = obj.inner_mut();
-                for (k, v) in pairs {
-                    o.__setitem__(k.into_value(), v);
+            V::Object(obj) => {
+                let mut dropped = Vec::new();
+                let mut it = items.into_iter();
+                while let Some(k) = it.next() {
+                    let Some(v) = it.next() else { break };
+                    let hashed = match self.hashable(k.clone())? {
+                        Ok(hashed) => hashed,
+                        Err(key) => {
+                            dropped.push(Unhashable { key, value: Some(v) });
+                            continue;
+                        }
+                    };
+                    let mut o = obj.inner_mut();
+                    match o.as_any_mut().and_then(|a| a.downcast_mut::<DictObject>()) {
+                        // Hashing the key again inside `__setitem__` would
+                        // borrow this object if the key contains it.
+                        Some(dict_obj) => {
+                            dict_obj.state_mut().insert(hashed, v);
+                        }
+                        None => o.__setitem__(k, v).map_err(|e| self.positioned(e))?,
+                    }
                 }
-                Ok(())
+                dropped
             }
-            other => {
-                let pos = self.pos;
-                match other {
-                    Some(item) => Self::stack_error("dict", &item.clone(), pos),
-                    None => self.error(ErrorCode::StackUnderflow),
-                }
-            }
+            other => return Self::stack_error("dict", &Item::Value(other.clone()), self.pos),
+        };
+
+        if !dropped.is_empty() {
+            self.record_dropped(&container, dropped);
         }
+
+        Ok(())
     }
 
     // ADDITEMS: insert into the stack-top set.
-    fn modify_set(&mut self, items: Vec<HashableValue>) -> Result<()> {
-        match self.stack.last() {
-            Some(Item::Value(V::Set(set))) => {
+    fn modify_set(
+        &mut self,
+        items: BTreeSet<HashableValue>,
+        dropped: Vec<Unhashable>,
+    ) -> Result<()> {
+        let container = match self.stack.last() {
+            Some(Item::Value(container @ V::Set(set))) => {
                 set.inner_mut().extend(items);
-                Ok(())
+                container
             }
-            other => {
-                let pos = self.pos;
-                match other {
-                    Some(item) => Self::stack_error("set", &item.clone(), pos),
-                    None => self.error(ErrorCode::StackUnderflow),
-                }
-            }
+            Some(item) => return Self::stack_error("set", &item.clone(), self.pos),
+            None => return self.error(ErrorCode::StackUnderflow),
+        };
+
+        if !dropped.is_empty() {
+            let container = container.clone();
+            self.record_dropped(&container, dropped);
         }
+
+        Ok(())
     }
 
     /// Assert that we reached the end of the stream.
@@ -1321,7 +1454,9 @@ impl<R: Read> Deserializer<R> {
                 Item::Global(Global::Bytearray)
             }
             (b"__builtin__", b"int") | (b"builtins", b"int") => Item::Global(Global::Int),
-            (b"copy_reg", b"_reconstructor") => Item::Global(Global::Reconstructor),
+            (b"copy_reg", b"_reconstructor") | (b"copyreg", b"_reconstructor") => {
+                Item::Global(Global::Reconstructor)
+            }
             _ => {
                 let modname = String::from_utf8(modname)
                     .map_err(|_| self.inner_error(ErrorCode::StringNotUTF8))?;
@@ -1346,16 +1481,20 @@ impl<R: Read> Deserializer<R> {
         match global {
             Global::Set => match argtuple.pop().map(Item::into_value_lossy) {
                 Some(V::List(items)) => {
-                    self.push_val(V::Set(Shared::new(Self::to_hashable_set(items))));
+                    let (set, dropped) = self.set_from_items(items.into_raw_or_cloned())?;
+                    let set = V::Set(Shared::new(set));
+                    self.record_dropped(&set, dropped);
+                    self.push_val(set);
                     Ok(())
                 }
                 _ => self.error(ErrorCode::InvalidValue("set() arg".into())),
             },
             Global::Frozenset => match argtuple.pop().map(Item::into_value_lossy) {
                 Some(V::List(items)) => {
-                    self.push_val(V::FrozenSet(SharedFrozen::new(Self::to_hashable_set(
-                        items,
-                    ))));
+                    let (set, dropped) = self.set_from_items(items.into_raw_or_cloned())?;
+                    let frozenset = V::FrozenSet(SharedFrozen::new(set));
+                    self.record_dropped(&frozenset, dropped);
+                    self.push_val(frozenset);
                     Ok(())
                 }
                 _ => self.error(ErrorCode::InvalidValue("frozenset() arg".into())),
@@ -1440,16 +1579,6 @@ impl<R: Read> Deserializer<R> {
                 Ok(())
             }
         }
-    }
-
-    // Convert a list of public values into a hashable set, skipping unhashable
-    // elements (matching the old converter's set/frozenset handling).
-    fn to_hashable_set(items: Shared<Vec<V>>) -> BTreeSet<HashableValue> {
-        items
-            .into_raw_or_cloned()
-            .into_iter()
-            .filter_map(|v| v.into_hashable().ok())
-            .collect()
     }
 
     fn stack_error<T>(what: &'static str, value: &Item, pos: usize) -> Result<T> {
@@ -1673,14 +1802,9 @@ impl<'de: 'a, 'a, R: Read> de::Deserializer<'de> for &'a mut Deserializer<R> {
                 let mut de = crate::value_impls::Deserializer::new(public_val);
                 serde::de::Deserializer::deserialize_any(&mut de, visitor)
             }
-            // A recursive back-edge: deserialize the live target, else unit.
-            V::Weak(w) => match w.upgrade() {
-                Some(v) => {
-                    self.value = Some(v);
-                    self.deserialize_any(visitor)
-                }
-                None => visitor.visit_unit(),
-            },
+            // A recursive back-edge. Following it would re-enter an enclosing
+            // container forever, so it deserializes as unit, like `from_value`.
+            V::Weak(_) => visitor.visit_unit(),
         }
     }
 
