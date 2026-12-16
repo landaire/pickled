@@ -19,8 +19,8 @@
 //!
 //! Pickle is very powerful.  It is capable of serializing pretty arbitrary
 //! graphs of Python objects, with most custom classes being serialized out
-//! of the box.  Currently, this crate only supports Python's built-in types
-//! that map easily to Rust constructs.  There are:
+//! of the box.  The serde functions (`from_*`, `to_*`) support Python's
+//! built-in types that map easily to Rust constructs:
 //!
 //! * None
 //! * Boolean (Rust `bool`)
@@ -28,18 +28,29 @@
 //! * Floats (Rust `f64`)
 //! * Bytes objects and bytearrays (see below)
 //! * (Unicode) strings (Rust `String`)
-//! * Lists and tuples (Rust `Vec<Value>`)
-//! * Sets and frozensets (Rust `HashSet<Value>`)
-//! * Dictionaries (Rust `HashMap<Value, Value>`)
+//! * Lists and tuples (Rust sequences such as `Vec<T>`)
+//! * Sets and frozensets (Rust sets such as `HashSet<T>`)
+//! * Dictionaries (Rust maps such as `HashMap<K, V>`)
 //!
-//! When deserializing, arbitrary Python objects saved using a pickled instance
-//! dictionary or `__setstate__` are replaced by that state, since version
-//! 0.5 of this library.
+//! Class instances deserialize as their state.
 //!
-//! *Note on enums:* Enum variants are serialized as Python tuples `(name,
-//! [data])` instead of mappings (or a plain string for unit variants), which is
-//! the representation selected by e.g. `serde_json`.  On deserialization, both
-//! the tuple form and the string/mapping form is accepted.
+//! The [`Value`] functions (`value_from_*`, `value_to_*`) keep more of the
+//! pickled object graph:
+//!
+//! * An object referenced several times in the pickle is decoded once and
+//!   shared (`Rc`) between its references, instead of being copied.
+//! * A recursive structure decodes with its back-edge as [`Value::Weak`].
+//! * A class instance decodes as [`Value::Object`], built by the
+//!   [`ObjectFactory`] in [`DeOptions`] or, by default, as a
+//!   [`object::DictObject`] holding its state.  Instances in protocol 0 and 1
+//!   pickles decode as their state dict unless an object factory or
+//!   [`DeOptions::replace_reconstructor_objects_structures`] is set.
+//!
+//! *Note on enums:* Enum variants are serialized as mappings `{name: data}`
+//! (or a plain string for unit variants), which is the representation
+//! selected by e.g. `serde_json`.  [`SerOptions::compat_enum_repr`] selects
+//! tuples `(name, [data])` instead.  On deserialization, both forms are
+//! accepted.
 //!
 //! *Note on bytes objects:* when deserializing bytes objects, you have to use a
 //! Rust wrapper type that enables deserialization from the serde data model's
@@ -52,8 +63,13 @@
 //!
 //! # Unsupported features
 //!
-//! - Recursive objects using the `PERSID` and `EXT` type opcodes.
-//! - Out-of-band data as introduced in Pickle protocol 5.
+//! - Persistent IDs (`PERSID`, `BINPERSID`), which refer to objects stored
+//!   outside the pickle, such as PyTorch tensor storage.
+//! - The extension registry (`EXT1`, `EXT2`, `EXT4`).
+//! - Out-of-band buffers from protocol 5 (`NEXT_BUFFER`, `READONLY_BUFFER`).
+//! - Calls to arbitrary callables through `REDUCE`. Only the builtins this
+//!   crate knows, class instances and an [`ObjectFactory`] are supported;
+//!   other calls are unresolved globals.
 //!
 //! # Exported API
 //!
@@ -66,7 +82,7 @@
 //!
 //! # Minimum Supported Rust Version
 //!
-//! The minimum supported version of the toolchain is 1.41.1.
+//! The minimum supported version of the toolchain is 1.88.
 
 pub use self::ser::SerOptions;
 pub use self::ser::Serializer;

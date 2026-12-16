@@ -169,7 +169,8 @@ impl TryFrom<u8> for Opcode {
 // pub const NEXT_BUFFER      : u8 = b'\x97'; // push next out-of-band buffer
 // pub const READONLY_BUFFER  : u8 = b'\x98'; // make top of stack readonly
 
-// Ops only used for recursive objects; these are unsupported.
+// Ops for objects held outside the pickle (persistent ids) or in the
+// extension registry; these are unsupported.
 // pub const PERSID           : u8 = b'P';    // push persistent object; id is taken from string arg
 // pub const BINPERSID        : u8 = b'Q';    //  "       "         "  ;  "  "   "     "  stack
 // pub const EXT1             : u8 = b'\x82'; // push object from extension registry; 1-byte index
