@@ -1186,7 +1186,7 @@ impl<R: Read> Deserializer<R> {
         let dropped = match &container {
             V::Dict(dict) => {
                 let (pairs, dropped) = self.pairs_from_flat(items)?;
-                dict.inner_mut().extend_sorted(pairs);
+                dict.inner_mut().extend(pairs);
                 dropped
             }
             V::Object(obj) => {
@@ -1762,8 +1762,8 @@ impl<R: Read> Deserializer<R> {
     /// A depth-first walk with an explicit stack visits each container once,
     /// by identity. A back-edge inside a mutable container (a list, dict or
     /// `DictObject` state) becomes a `Value::Weak`, or `None` with
-    /// `replace_recursive_structures`. Acyclic data is walked once and left
-    /// unchanged.
+    /// `replace_recursive_structures`. The walk also trims each dict's spare
+    /// capacity from batched inserts. Acyclic data is otherwise unchanged.
     fn break_cycles(&self, root: &V) {
         let replace = self.options.replace_recursive_structures;
         let mut visited: HashSet<*const ()> = HashSet::new();
@@ -1812,14 +1812,21 @@ fn next_unvisited_child(
         }
         Node::Dict(s) => {
             let mut dict = s.inner_mut();
+            if *idx == 0 {
+                dict.shrink_to_fit();
+            }
             scan_slots(dict.values_mut_from(*idx), idx, replace, visited, path)
         }
         Node::Object(s) => {
             let mut object = s.inner_mut();
-            let dict = object
+            let state = object
                 .as_any_mut()
-                .and_then(|any| any.downcast_mut::<DictObject>())?;
-            scan_slots(dict.state_mut().values_mut_from(*idx), idx, replace, visited, path)
+                .and_then(|any| any.downcast_mut::<DictObject>())?
+                .state_mut();
+            if *idx == 0 {
+                state.shrink_to_fit();
+            }
+            scan_slots(state.values_mut_from(*idx), idx, replace, visited, path)
         }
         // A tuple cannot have a back-edge slot replaced, but nested mutable
         // containers can still break their cycles.

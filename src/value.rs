@@ -6,10 +6,12 @@
 
 //! Python values, and serialization instances for them.
 
+use hashbrown::HashTable;
 use num_bigint::BigInt;
 use num_bigint::Sign;
 use num_traits::Float;
 use num_traits::Signed;
+use num_traits::FromPrimitive;
 use num_traits::ToPrimitive;
 use std::cell::Ref;
 use std::cell::RefCell;
@@ -20,6 +22,10 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::btree_set;
 use std::fmt;
+use std::hash::BuildHasher;
+use std::hash::Hash;
+use std::hash::Hasher;
+use std::hash::RandomState;
 use std::mem;
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
@@ -126,8 +132,9 @@ impl SharedPayload for BTreeSet<HashableValue> {}
 
 impl Payload for Dict {
     fn take_children(&mut self, garbage: &mut Vec<Garbage>) {
-        if !self.entries.is_empty() {
-            garbage.push(Garbage::Entries(mem::take(&mut self.entries).into_iter()));
+        let entries = self.take_entries();
+        if !entries.is_empty() {
+            garbage.push(Garbage::Entries(entries.into_iter()));
         }
     }
 }
@@ -485,183 +492,187 @@ where
     }
 }
 
-/// A Python dictionary: `(key, value)` entries kept **sorted by key**.
+/// A Python dictionary: `(key, value)` entries in insertion order, like a
+/// Python 3.7+ `dict` and the order a pickle writes them in.
 ///
-/// Backed by a flat `Vec` rather than a `BTreeMap`. Pickle dict and
-/// object-state maps are overwhelmingly tiny, and a `BTreeMap` allocates a
-/// fixed-capacity node per map regardless of how few entries it holds, so for
-/// the many small maps in a typical pickle a sorted `Vec` is several times
-/// tighter in memory. Lookups stay `O(log n)` via binary search.
+/// Keys are unique under `HashableValue`'s `PartialEq`, which treats equal
+/// numbers of different types as one key, as Python does. Inserting an
+/// existing key keeps its first key and position and replaces the value.
+/// Since NaN != NaN, a NaN key is never found by lookup; Python finds one
+/// only by identity.
 ///
-/// # Invariant
-///
-/// Entries are always sorted by key (using `HashableValue`'s `Ord`) with no
-/// duplicate keys. Every constructor and mutator upholds this, so iteration
-/// yields entries in key order -- identical to the order a `BTreeMap` with the
-/// same keys would produce. `get`/`contains_key` rely on this ordering.
-#[derive(Clone, Default, PartialEq)]
+/// Pickle dicts and object-state maps are overwhelmingly tiny, so a small
+/// dict is just its entry `Vec`, searched linearly. A dict past a few
+/// entries also gets a hash index with a per-dict random seed.
+#[derive(Clone)]
 pub struct Dict {
-    entries: Vec<(HashableValue, Value)>,
+    repr: Repr,
 }
 
-impl Dict {
-    pub fn new() -> Self {
-        Dict {
-            entries: Vec::new(),
-        }
-    }
+type Entry = (HashableValue, Value);
 
-    /// Wrap an already-sorted, duplicate-free entry vector without re-checking.
-    /// The caller must guarantee the sort-by-key invariant.
-    pub fn from_sorted_unchecked(entries: Vec<(HashableValue, Value)>) -> Self {
-        debug_assert!(
-            entries.windows(2).all(|w| w[0].0 < w[1].0),
-            "Dict::from_sorted_unchecked given unsorted entries"
-        );
-        Dict { entries }
+impl Dict {
+    /// Dicts longer than this get a hash index.
+    const INDEX_FROM: usize = 8;
+
+    pub fn new() -> Self {
+        Self {
+            repr: Repr::Small(Vec::new()),
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    fn position(&self, key: &HashableValue) -> std::result::Result<usize, usize> {
-        self.entries.binary_search_by(|(k, _)| k.cmp(key))
+        self.entries().is_empty()
     }
 
     pub fn get(&self, key: &HashableValue) -> Option<&Value> {
-        self.position(key).ok().map(|i| &self.entries[i].1)
+        self.position(key).map(|idx| &self.entries()[idx].1)
     }
 
     pub fn get_mut(&mut self, key: &HashableValue) -> Option<&mut Value> {
-        match self.position(key) {
-            Ok(i) => Some(&mut self.entries[i].1),
-            Err(_) => None,
-        }
+        let idx = self.position(key)?;
+
+        Some(&mut self.entries_mut()[idx].1)
     }
 
     pub fn contains_key(&self, key: &HashableValue) -> bool {
-        self.position(key).is_ok()
+        self.position(key).is_some()
     }
 
-    /// Insert a key/value pair, keeping entries sorted. Returns the previous
-    /// value if the key was already present.
+    /// Insert a key/value pair. An existing key keeps its key and position
+    /// and gets the new value; the previous value is returned.
     pub fn insert(&mut self, key: HashableValue, value: Value) -> Option<Value> {
-        match self.position(&key) {
-            Ok(i) => Some(std::mem::replace(&mut self.entries[i].1, value)),
-            Err(i) => {
-                self.entries.insert(i, (key, value));
-                None
-            }
+        if let Some(idx) = self.position(&key) {
+            return Some(mem::replace(&mut self.entries_mut()[idx].1, value));
         }
-    }
 
-    /// Bulk-insert a batch of entries (e.g. a whole pickle `SETITEMS`), keeping
-    /// the dict sorted with last-wins on duplicate keys. When the dict starts
-    /// empty -- the common case for a freshly built pickle dict -- the batch is
-    /// sorted once (`O(n log n)`) and taken directly, avoiding `O(n^2)` inserts.
-    /// As in Python, updating an existing key keeps the original key object
-    /// and replaces only the value.
-    pub fn extend_sorted(&mut self, mut batch: Vec<(HashableValue, Value)>) {
-        if batch.is_empty() {
-            return;
-        }
-        batch.sort_by(|a, b| a.0.cmp(&b.0));
-        batch.dedup_by(|later, kept| {
-            later.0.cmp(&kept.0) == Ordering::Equal && {
-                std::mem::swap(&mut kept.1, &mut later.1);
-                true
-            }
-        });
-        if self.entries.is_empty() {
-            self.entries = batch;
-            return;
-        }
-        if batch.len() <= Self::SMALL_BATCH {
-            for (key, value) in batch {
-                self.insert(key, value);
-            }
-            return;
-        }
-        // Merge by binary search: m log n key comparisons instead of n + m,
-        // since pickles fill large dicts in many batches.
-        let old = std::mem::take(&mut self.entries);
-        let mut merged = Vec::with_capacity(old.len() + batch.len());
-        let mut rest = old.into_iter();
-        for (key, value) in batch {
-            let before = rest
-                .as_slice()
-                .partition_point(|(e, _)| e.cmp(&key) == Ordering::Less);
-            merged.extend(rest.by_ref().take(before));
-            match rest.as_slice().first() {
-                Some((e, _)) if e.cmp(&key) == Ordering::Equal => {
-                    let (e, _) = rest.next().expect("first() was Some");
-                    merged.push((e, value));
+        match &mut self.repr {
+            Repr::Small(entries) => {
+                entries.push((key, value));
+                if entries.len() > Self::INDEX_FROM {
+                    let entries = mem::take(entries);
+                    self.repr = Repr::Indexed(Box::new(Indexed::new(entries)));
                 }
-                _ => merged.push((key, value)),
             }
+            Repr::Indexed(indexed) => indexed.push(key, value),
         }
-        merged.extend(rest);
-        self.entries = merged;
-    }
 
-    /// Batches up to this size go into a dict by single inserts rather than a
-    /// rebuild of its entries.
-    const SMALL_BATCH: usize = 16;
+        None
+    }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&HashableValue, &Value)> {
-        self.entries.iter().map(|(k, v)| (k, v))
+        self.entries().iter().map(|(k, v)| (k, v))
     }
 
     pub fn keys(&self) -> impl ExactSizeIterator<Item = &HashableValue> {
-        self.entries.iter().map(|(k, _)| k)
+        self.entries().iter().map(|(k, _)| k)
     }
 
     pub fn values(&self) -> impl ExactSizeIterator<Item = &Value> {
-        self.entries.iter().map(|(_, v)| v)
+        self.entries().iter().map(|(_, v)| v)
     }
 
     pub fn values_mut(&mut self) -> impl ExactSizeIterator<Item = &mut Value> {
-        self.entries.iter_mut().map(|(_, v)| v)
+        self.entries_mut().iter_mut().map(|(_, v)| v)
     }
 
     /// Values from position `start` on. Unlike `values_mut().skip(start)`,
     /// this does not step through the skipped entries.
     pub(crate) fn values_mut_from(&mut self, start: usize) -> impl Iterator<Item = &mut Value> {
-        let start = start.min(self.entries.len());
-        self.entries[start..].iter_mut().map(|(_, v)| v)
+        let entries = self.entries_mut();
+        let start = start.min(entries.len());
+        entries[start..].iter_mut().map(|(_, v)| v)
     }
 
-    /// The backing entries as a sorted slice.
+    /// The entries in dict order.
     pub fn as_slice(&self) -> &[(HashableValue, Value)] {
-        &self.entries
+        self.entries()
     }
 
     pub fn into_entries(self) -> Vec<(HashableValue, Value)> {
-        self.entries
+        self.repr.into_entries()
+    }
+
+    fn entries(&self) -> &[Entry] {
+        match &self.repr {
+            Repr::Small(entries) => entries,
+            Repr::Indexed(indexed) => &indexed.entries,
+        }
+    }
+
+    /// Mutable entries; their keys must not change, or the index goes stale.
+    fn entries_mut(&mut self) -> &mut [Entry] {
+        match &mut self.repr {
+            Repr::Small(entries) => entries,
+            Repr::Indexed(indexed) => &mut indexed.entries,
+        }
+    }
+
+    /// Make room for `additional` more entries. A first batch gets exactly
+    /// its size, since most dicts are filled by one batch and never grow.
+    fn reserve(&mut self, additional: usize) {
+        match &mut self.repr {
+            Repr::Small(entries) if entries.capacity() == 0 => entries.reserve_exact(additional),
+            Repr::Small(entries) => entries.reserve(additional),
+            Repr::Indexed(indexed) => {
+                let Indexed {
+                    entries,
+                    positions,
+                    hasher,
+                } = &mut **indexed;
+                entries.reserve(additional);
+                positions.reserve(additional, |&slot| hasher.hash_one(&entries[slot as usize].0));
+            }
+        }
+    }
+
+    /// Drop spare capacity left by batched inserts. A dict of up to
+    /// `KEEP_INDEX_FROM` entries also drops its index: a scan of that many is
+    /// cheap, and the index would cost a large share of the dict's memory.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        const KEEP_INDEX_FROM: usize = 64;
+
+        match &mut self.repr {
+            Repr::Small(entries) => entries.shrink_to_fit(),
+            Repr::Indexed(indexed) if indexed.entries.len() <= KEEP_INDEX_FROM => {
+                let mut entries = mem::take(&mut indexed.entries);
+                entries.shrink_to_fit();
+                self.repr = Repr::Small(entries);
+            }
+            Repr::Indexed(indexed) => {
+                let Indexed {
+                    entries,
+                    positions,
+                    hasher,
+                } = &mut **indexed;
+                entries.shrink_to_fit();
+                positions.shrink_to_fit(|&slot| hasher.hash_one(&entries[slot as usize].0));
+            }
+        }
+    }
+
+    fn take_entries(&mut self) -> Vec<Entry> {
+        mem::take(&mut self.repr).into_entries()
+    }
+
+    fn position(&self, key: &HashableValue) -> Option<usize> {
+        match &self.repr {
+            Repr::Small(entries) => entries.iter().position(|(k, _)| k == key),
+            Repr::Indexed(indexed) => indexed.position(key),
+        }
     }
 }
 
 impl FromIterator<(HashableValue, Value)> for Dict {
     fn from_iter<I: IntoIterator<Item = (HashableValue, Value)>>(iter: I) -> Self {
-        let mut entries: Vec<(HashableValue, Value)> = iter.into_iter().collect();
-        // Stable sort by key, then drop duplicate keys keeping the last value
-        // written (matches repeated `BTreeMap::insert`). Dedup compares with
-        // `Ord` (not `PartialEq`) so it collapses exactly the keys that sort and
-        // binary-search treat as equal -- `HashableValue`'s cross-type numeric
-        // ordering makes e.g. `Bool(true)` and `Int(1)` `Ordering::Equal`.
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        entries.dedup_by(|later, kept| {
-            later.0.cmp(&kept.0) == Ordering::Equal && {
-                std::mem::swap(&mut kept.1, &mut later.1);
-                true
-            }
-        });
-        Dict { entries }
+        let mut dict = Dict::new();
+        dict.extend(iter);
+
+        dict
     }
 }
 
@@ -669,7 +680,7 @@ impl IntoIterator for Dict {
     type Item = (HashableValue, Value);
     type IntoIter = std::vec::IntoIter<(HashableValue, Value)>;
     fn into_iter(self) -> Self::IntoIter {
-        self.entries.into_iter()
+        self.into_entries().into_iter()
     }
 }
 
@@ -680,15 +691,36 @@ impl<'a> IntoIterator for &'a Dict {
         fn(&'a (HashableValue, Value)) -> (&'a HashableValue, &'a Value),
     >;
     fn into_iter(self) -> Self::IntoIter {
-        self.entries.iter().map(|(k, v)| (k, v))
+        self.entries().iter().map(|(k, v)| (k, v))
     }
 }
 
+impl Default for Dict {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Inserts in order: a repeated key keeps its first position and takes the
+/// last value.
 impl Extend<(HashableValue, Value)> for Dict {
     fn extend<I: IntoIterator<Item = (HashableValue, Value)>>(&mut self, iter: I) {
+        let iter = iter.into_iter();
+        self.reserve(iter.size_hint().0);
         for (k, v) in iter {
             self.insert(k, v);
         }
+    }
+}
+
+/// Equal when both hold the same keys with equal values, in any order, as
+/// Python compares dicts.
+impl PartialEq for Dict {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len()
+            && self
+                .iter()
+                .all(|(key, value)| other.get(key).is_some_and(|other_value| value == other_value))
     }
 }
 
@@ -696,6 +728,84 @@ impl fmt::Debug for Dict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_map().entries(self.iter()).finish()
     }
+}
+
+#[derive(Clone)]
+enum Repr {
+    // A `Box` keeps the large case out of line, so a dict stays one `Vec`
+    // wide.
+    Small(Vec<Entry>),
+    Indexed(Box<Indexed>),
+}
+
+impl Default for Repr {
+    fn default() -> Self {
+        Repr::Small(Vec::new())
+    }
+}
+
+impl Repr {
+    fn into_entries(self) -> Vec<Entry> {
+        match self {
+            Repr::Small(entries) => entries,
+            Repr::Indexed(indexed) => indexed.entries,
+        }
+    }
+}
+
+/// Entries with a hash index of their positions.
+#[derive(Clone)]
+struct Indexed {
+    entries: Vec<Entry>,
+    positions: HashTable<u32>,
+    // Seeded per dict, so crafted keys cannot force collisions.
+    hasher: RandomState,
+}
+
+impl Indexed {
+    fn new(entries: Vec<Entry>) -> Self {
+        let hasher = RandomState::new();
+        // Sized for the entries' capacity, which `reserve` set for the batch
+        // being inserted.
+        let mut positions = HashTable::with_capacity(entries.capacity());
+        for (idx, (key, _)) in entries.iter().enumerate() {
+            let hash = hasher.hash_one(key);
+            positions.insert_unique(hash, position_slot(idx), |&slot| {
+                hasher.hash_one(&entries[slot as usize].0)
+            });
+        }
+
+        Self {
+            entries,
+            positions,
+            hasher,
+        }
+    }
+
+    fn position(&self, key: &HashableValue) -> Option<usize> {
+        let hash = self.hasher.hash_one(key);
+        self.positions
+            .find(hash, |&slot| self.entries[slot as usize].0 == *key)
+            .map(|&slot| slot as usize)
+    }
+
+    /// Append a key known to be absent.
+    fn push(&mut self, key: HashableValue, value: Value) {
+        let hash = self.hasher.hash_one(&key);
+        let slot = position_slot(self.entries.len());
+        self.entries.push((key, value));
+
+        let Indexed {
+            entries,
+            positions,
+            hasher,
+        } = self;
+        positions.insert_unique(hash, slot, |&slot| hasher.hash_one(&entries[slot as usize].0));
+    }
+}
+
+fn position_slot(idx: usize) -> u32 {
+    u32::try_from(idx).expect("a dict holds fewer than 2^32 entries")
 }
 
 /// Represents all primitive builtin Python values that can be restored by
@@ -730,7 +840,7 @@ pub enum Value {
     Set(Shared<BTreeSet<HashableValue>>),
     /// Frozen (immutable) set
     FrozenSet(SharedFrozen<BTreeSet<HashableValue>>),
-    /// Dictionary (map), stored as sorted entries (see [`Dict`]).
+    /// Dictionary (map), entries in insertion order (see [`Dict`]).
     Dict(Shared<Dict>),
     /// Python object reconstructed during unpickling
     Object(Shared<Box<dyn PickleObject>>),
@@ -821,17 +931,17 @@ impl PartialEq for Value {
         };
 
         while let Some((a, b, idx)) = stack.last_mut() {
-            let step = a
-                .with_child(*idx, |a_key, a_value| {
-                    b.with_child(*idx, |b_key, b_value| {
-                        if a_key != b_key {
-                            return Compare::Unequal;
-                        }
+            // Dicts and object states pair entries by key, so their order
+            // does not matter.
+            let step = a.with_child(*idx, |key, a_value| {
+                let b_value_eq = |b_value: &Value| shallow_eq(a_value, b_value);
+                let step = match key {
+                    Some(key) => b.with_value_for(key, b_value_eq),
+                    None => b.with_child(*idx, |_, b_value| b_value_eq(b_value)),
+                };
 
-                        shallow_eq(a_value, b_value)
-                    })
-                })
-                .flatten();
+                step.unwrap_or(Compare::Unequal)
+            });
             *idx += 1;
             match step {
                 None => {
@@ -1042,6 +1152,20 @@ impl Node {
                 let (key, value) = dict_object(&**object)?.state().as_slice().get(idx)?;
 
                 Some(f(Some(key), value))
+            }
+        }
+    }
+
+    /// Call `f` with the value under `key` in a dict or object state, or
+    /// return `None` if it is missing.
+    pub(crate) fn with_value_for<R>(&self, key: &HashableValue, f: impl FnOnce(&Value) -> R) -> Option<R> {
+        match self {
+            Node::List(_) | Node::Tuple(_) => None,
+            Node::Dict(s) => s.inner().get(key).map(f),
+            Node::Object(s) => {
+                let object = s.inner();
+
+                dict_object(&**object)?.state().get(key).map(f)
             }
         }
     }
@@ -2117,6 +2241,88 @@ fn shallow_hashable_eq<'a>(a: &'a HashableValue, b: &'a HashableValue) -> Compar
 }
 
 impl Eq for HashableValue {}
+
+/// Consistent with `PartialEq`: equal numbers hash alike whatever their type,
+/// so `Bool`, `I64`, `Int` and integral `F64` hash as the integer they equal.
+impl Hash for HashableValue {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let mut stack: Vec<Elements<'_>> = Vec::new();
+        let mut next = Some(self);
+
+        loop {
+            if let Some(value) = next.take() {
+                hash_shallow(value, state);
+                stack.extend(hashable_children(value).map(|(elements, _)| elements));
+            }
+
+            let Some(elements) = stack.last_mut() else {
+                return;
+            };
+            next = elements.next();
+            if next.is_none() {
+                stack.pop();
+            }
+        }
+    }
+}
+
+/// Hash a value without its elements, which the caller hashes after it. A
+/// container's length keeps the element sequence unambiguous.
+fn hash_shallow<H: Hasher>(value: &HashableValue, state: &mut H) {
+    match value {
+        HashableValue::None => state.write_u8(0),
+        HashableValue::Bool(b) => hash_integer(i64::from(*b), state),
+        HashableValue::I64(i) => hash_integer(*i, state),
+        HashableValue::Int(i) => match i.to_i64() {
+            Some(i) => hash_integer(i, state),
+            None => hash_big_integer(i, state),
+        },
+        HashableValue::F64(f) => hash_float(*f, state),
+        HashableValue::Bytes(b) => {
+            state.write_u8(4);
+            b.inner().hash(state);
+        }
+        HashableValue::String(s) => {
+            state.write_u8(5);
+            s.inner().hash(state);
+        }
+        HashableValue::Tuple(t) => {
+            state.write_u8(6);
+            state.write_usize(t.inner().len());
+        }
+        // A frozenset iterates in `Ord` order and its `PartialEq` compares
+        // elements in that order, so hashing them in it is consistent.
+        HashableValue::FrozenSet(s) => {
+            state.write_u8(7);
+            state.write_usize(s.inner().len());
+        }
+    }
+}
+
+fn hash_integer<H: Hasher>(i: i64, state: &mut H) {
+    state.write_u8(1);
+    state.write_i64(i);
+}
+
+fn hash_big_integer<H: Hasher>(i: &BigInt, state: &mut H) {
+    state.write_u8(2);
+    i.hash(state);
+}
+
+fn hash_float<H: Hasher>(f: f64, state: &mut H) {
+    // An integral float equals the integer of its value (and -0.0 equals 0).
+    if f.is_finite() && f.fract() == 0.0 {
+        if let Some(i) = f.to_i64() {
+            return hash_integer(i, state);
+        }
+        if let Some(i) = BigInt::from_f64(f) {
+            return hash_big_integer(&i, state);
+        }
+    }
+
+    state.write_u8(3);
+    state.write_u64(f.to_bits());
+}
 
 impl PartialOrd for HashableValue {
     fn partial_cmp(&self, other: &HashableValue) -> Option<Ordering> {

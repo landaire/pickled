@@ -1502,11 +1502,10 @@ mod value_tests {
     #[test]
     fn dict_updates_keep_the_original_key() {
         let mut dict: crate::Dict = (0..20).map(|i| (HashableValue::I64(i), Value::I64(i))).collect();
-        // One entry takes the insert path; this batch is large enough to merge.
-        dict.extend_sorted(vec![(HashableValue::Bool(true), Value::I64(100))]);
+        dict.extend(vec![(HashableValue::Bool(true), Value::I64(100))]);
         let mut batch: Vec<_> = (10..30).map(|i| (HashableValue::I64(i), Value::I64(-i))).collect();
         batch.push((HashableValue::Bool(false), Value::I64(-100)));
-        dict.extend_sorted(batch);
+        dict.extend(batch);
 
         assert_eq!(dict.len(), 30);
         let keys: Vec<String> = dict.keys().take(2).map(ToString::to_string).collect();
@@ -1515,6 +1514,128 @@ mod value_tests {
         assert_eq!(dict.get(&HashableValue::I64(1)), Some(&Value::I64(100)));
         assert_eq!(dict.get(&HashableValue::I64(9)), Some(&Value::I64(9)));
         assert_eq!(dict.get(&HashableValue::I64(29)), Some(&Value::I64(-29)));
+    }
+
+    #[test]
+    fn dicts_keep_insertion_order() {
+        // pickle.dumps({"b": 1, "a": 2, 10: 3, 2: 4}, protocol=2)
+        let data = b"\x80\x02}q\x00(X\x01\x00\x00\x00bq\x01K\x01X\x01\x00\x00\x00aq\x02K\x02K\nK\x03K\x02K\x04u.";
+        let keys = |value: &Value| -> Vec<String> {
+            let dict = value.dict_ref().expect("dict").inner();
+            dict.keys().map(ToString::to_string).collect()
+        };
+
+        let value = value_from_slice(data, DeOptions::new()).unwrap();
+        assert_eq!(keys(&value), [r#""b""#, r#""a""#, "10", "2"]);
+
+        let written = value_to_vec(&value, SerOptions::new()).unwrap();
+        let reread = value_from_slice(&written, DeOptions::new()).unwrap();
+        assert_eq!(keys(&reread), [r#""b""#, r#""a""#, "10", "2"]);
+    }
+
+    #[test]
+    fn duplicate_dict_keys_keep_the_first_position_and_last_value() {
+        // {"b": 1, "a": 2, "b": 3} via SETITEMS, then 1 and True as one key.
+        let data = b"\x80\x02}(X\x01\x00\x00\x00bK\x01X\x01\x00\x00\x00aK\x02X\x01\x00\x00\x00bK\x03K\x01K\x04\x88K\x05u.";
+        let value = value_from_slice(data, DeOptions::new()).unwrap();
+        let dict = value.dict_ref().expect("dict").inner();
+        let entries: Vec<String> = dict.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+        assert_eq!(entries, [r#""b": 3"#, r#""a": 2"#, "1: 5"]);
+    }
+
+    #[test]
+    fn large_dicts_keep_order_and_find_keys() {
+        let mut dict: crate::Dict = (0..100).rev().map(|i| (HashableValue::I64(i), Value::I64(i))).collect();
+        dict.insert(HashableValue::F64(50.0), Value::None);
+
+        assert_eq!(dict.len(), 100);
+        assert_eq!(dict.keys().next(), Some(&HashableValue::I64(99)));
+        assert_eq!(dict.as_slice()[49], (HashableValue::I64(50), Value::None));
+        assert!((0..100).all(|i| dict.contains_key(&HashableValue::I64(i))));
+        assert!(!dict.contains_key(&HashableValue::I64(100)));
+    }
+
+    #[test]
+    fn decoded_dicts_of_any_size_find_their_keys() {
+        // Sizes around the index thresholds, with keys inserted in reverse.
+        for len in [8, 9, 30, 64, 65, 2500] {
+            let mut data = b"\x80\x02}(".to_vec();
+            for i in (0..len).rev() {
+                data.extend(b"J");
+                data.extend((i as i32).to_le_bytes());
+                data.extend(b"N");
+            }
+            data.extend(b"u.");
+
+            let value = value_from_slice(&data, DeOptions::new()).unwrap();
+            let mut dict = value.dict_ref().expect("dict").inner_mut();
+            assert_eq!(dict.keys().next(), Some(&HashableValue::I64(len - 1)));
+            assert!((0..len).all(|i| dict.contains_key(&HashableValue::I64(i))), "len {len}");
+            assert_eq!(dict.insert(HashableValue::F64(3.0), Value::I64(3)), Some(Value::None));
+            dict.insert(HashableValue::I64(len), Value::None);
+            assert_eq!(dict.len() as i64, len + 1);
+            assert_eq!(dict.get(&HashableValue::Bool(true)), Some(&Value::None));
+        }
+    }
+
+    #[test]
+    fn dict_equality_ignores_order() {
+        for len in [3, 50] {
+            let forward: crate::Dict = (0..len).map(|i| (HashableValue::I64(i), Value::I64(i))).collect();
+            let backward: crate::Dict = (0..len).rev().map(|i| (HashableValue::I64(i), Value::I64(i))).collect();
+            assert_eq!(forward, backward);
+
+            let nested = |dict: &crate::Dict| {
+                Value::List(vec![Value::Dict(crate::value::Shared::new(dict.clone()))].into())
+            };
+            assert_eq!(nested(&forward), nested(&backward));
+
+            let mut a = DictObject::new("m".into(), "C".into());
+            a.__setstate__(Value::Dict(forward.clone().into())).unwrap();
+            let mut b = DictObject::new("m".into(), "C".into());
+            b.__setstate__(Value::Dict(backward.clone().into())).unwrap();
+            assert!(a.eq_dyn(&b));
+            assert_eq!(a.cmp_dyn(&b), std::cmp::Ordering::Equal);
+            let object = |o: DictObject| Value::Object(crate::value::Shared::new(Box::new(o)));
+            assert_eq!(object(a), object(b));
+        }
+
+        let a: crate::Dict = [(hpyobj!(i = 1), pyobj!(i = 1)), (hpyobj!(i = 2), pyobj!(i = 2))].into_iter().collect();
+        let b: crate::Dict = [(hpyobj!(i = 2), pyobj!(i = 1)), (hpyobj!(i = 1), pyobj!(i = 2))].into_iter().collect();
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn equal_hashables_hash_equal() {
+        use std::hash::BuildHasher;
+
+        let state = std::hash::RandomState::new();
+        let big: BigInt = BigInt::from(1) << 70;
+        let groups = [
+            vec![
+                hpyobj!(i = 1),
+                hpyobj!(b = True),
+                hpyobj!(f = 1.0),
+                hpyobj!(ii = BigInt::from(1)),
+            ],
+            vec![hpyobj!(i = 0), hpyobj!(f = -0.0), hpyobj!(b = False)],
+            vec![hpyobj!(ii = big), hpyobj!(f = 2f64.powi(70))],
+            vec![hpyobj!(t = (i = 1, f = 2.0)), hpyobj!(t = (b = True, i = 2))],
+            vec![hpyobj!(fs = (i = 1, f = 2.5)), hpyobj!(fs = (f = 1.0, f = 2.5))],
+        ];
+        for group in groups {
+            for value in &group {
+                assert_eq!(value, &group[0]);
+                assert_eq!(state.hash_one(value), state.hash_one(&group[0]), "{value:?}");
+            }
+        }
+
+        let mut deep = HashableValue::Tuple(Vec::new().into());
+        for _ in 0..100_000 {
+            deep = HashableValue::Tuple(vec![deep].into());
+        }
+        let copy = deep.clone();
+        assert_eq!(state.hash_one(&deep), state.hash_one(&copy));
     }
 
     #[derive(Clone, Debug)]

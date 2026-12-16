@@ -145,8 +145,8 @@ pub type ObjectFactory = Rc<dyn Fn(ObjectConstructionInfo<'_>) -> Option<Box<dyn
 pub struct DictObject {
     module: String,
     class: String,
-    /// Restored object state, stored as a sorted [`Dict`] (a flat `Vec`, not a
-    /// `BTreeMap`) so the many tiny state maps in a typical pickle stay compact.
+    /// Restored object state, in insertion order. A [`Dict`] is a flat `Vec`
+    /// while small, so the many tiny state maps in a typical pickle stay compact.
     state: Dict,
 }
 
@@ -159,7 +159,7 @@ impl DictObject {
         }
     }
 
-    /// Access the internal state dictionary (entries sorted by key).
+    /// Access the internal state dictionary (entries in insertion order).
     pub fn state(&self) -> &Dict {
         &self.state
     }
@@ -219,14 +219,7 @@ impl PickleObject for DictObject {
         match dict_state {
             Value::Dict(d) => {
                 let d = d.inner();
-                if self.state.is_empty() {
-                    // Source is already sorted; collect directly into the Dict.
-                    self.state = d.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                } else {
-                    for (k, v) in d.iter() {
-                        self.state.insert(k.clone(), v.clone());
-                    }
-                }
+                self.state.extend(d.iter().map(|(k, v)| (k.clone(), v.clone())));
             }
             Value::None => {} // No dict state
             other => {
@@ -296,13 +289,13 @@ impl PickleObject for DictObject {
 
     fn cmp_dyn(&self, other: &dyn PickleObject) -> Ordering {
         match other.as_any().downcast_ref::<Self>() {
-            Some(other) => self.class_info().cmp(&other.class_info()).then_with(|| {
-                // Compare by keys (HashableValue is Ord), then by length
-                self.state
-                    .keys()
-                    .cmp(other.state.keys())
-                    .then_with(|| self.state.len().cmp(&other.state.len()))
-            }),
+            // By length, then by keys in key order, so state order does not
+            // matter, as for `eq_dyn`.
+            Some(other) => self
+                .class_info()
+                .cmp(&other.class_info())
+                .then_with(|| self.state.len().cmp(&other.state.len()))
+                .then_with(|| sorted_keys(&self.state).cmp(&sorted_keys(&other.state))),
             None => self.class_info().cmp(&other.class_info()),
         }
     }
@@ -318,4 +311,11 @@ impl PickleObject for DictObject {
     fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
         Some(self)
     }
+}
+
+fn sorted_keys(dict: &Dict) -> Vec<&HashableValue> {
+    let mut keys: Vec<&HashableValue> = dict.keys().collect();
+    keys.sort_unstable();
+
+    keys
 }
