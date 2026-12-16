@@ -16,6 +16,7 @@ use serde::ser;
 use serde::ser::Serialize;
 use serde::ser::SerializeMap;
 use serde::ser::SerializeSeq;
+use serde::ser::SerializeTuple;
 use std::collections::BTreeSet;
 use std::io;
 
@@ -869,14 +870,17 @@ impl Serialize for Value {
             Value::Bool(b) => serializer.serialize_bool(b),
             Value::I64(i) => serializer.serialize_i64(i),
             Value::Int(ref big_int) => {
-                serializer.serialize_i128(big_int.to_i128().expect("cannot serialize bigint"))
+                let int = big_int.to_i128().ok_or_else(|| {
+                    <S::Error as ser::Error>::custom("integer does not fit in i128")
+                })?;
+                serializer.serialize_i128(int)
             }
             Value::F64(f) => serializer.serialize_f64(f),
             Value::Bytes(ref shared) => serializer.serialize_bytes(shared.inner()),
             Value::String(ref shared) => serializer.serialize_str(shared.inner()),
             Value::Tuple(ref shared) => {
                 let inner = shared.inner();
-                let mut seq = serializer.serialize_seq(Some(inner.len()))?;
+                let mut seq = serializer.serialize_tuple(inner.len())?;
                 for item in inner.iter() {
                     seq.serialize_element(item)?;
                 }
@@ -909,19 +913,8 @@ impl Serialize for Value {
             Value::Dict(ref shared) => {
                 let inner = shared.inner();
                 let mut map = serializer.serialize_map(Some(inner.len()))?;
-
-                let mut kv_pairs = Vec::from_iter(
-                    inner
-                        .iter()
-                        .filter_map(|(key, value)| Some((key.to_string_key()?, value))),
-                );
-
-                kv_pairs.sort_by(|(this_key, _this_value), (other_key, _other_value)| {
-                    this_key.cmp(other_key)
-                });
-
-                for (key, value) in kv_pairs.iter() {
-                    map.serialize_entry(key.as_ref(), value)?;
+                for (key, value) in inner.iter() {
+                    map.serialize_entry(key, value)?;
                 }
                 map.end()
             }
@@ -943,22 +936,27 @@ impl Serialize for HashableValue {
             HashableValue::Bool(b) => serializer.serialize_bool(b),
             HashableValue::I64(i) => serializer.serialize_i64(i),
             HashableValue::Int(ref big_int) => {
-                serializer.serialize_i128(big_int.to_i128().expect("cannot serialize bigint"))
+                let int = big_int.to_i128().ok_or_else(|| {
+                    <S::Error as ser::Error>::custom("integer does not fit in i128")
+                })?;
+                serializer.serialize_i128(int)
             }
             HashableValue::F64(f) => serializer.serialize_f64(f),
             HashableValue::Bytes(ref shared) => serializer.serialize_bytes(shared.inner()),
             HashableValue::String(ref shared) => serializer.serialize_str(shared.inner()),
             HashableValue::Tuple(ref shared) => {
                 let inner = shared.inner();
-                let mut seq = serializer.serialize_seq(Some(inner.len()))?;
+                let mut seq = serializer.serialize_tuple(inner.len())?;
                 for item in inner.iter() {
                     seq.serialize_element(item)?;
                 }
                 seq.end()
             }
+            // serde has no set type. A tuple keeps the frozenset hashable when
+            // it is a dict key or set item; a sequence would decode as a list.
             HashableValue::FrozenSet(ref shared) => {
                 let inner = shared.inner();
-                let mut seq = serializer.serialize_seq(Some(inner.len()))?;
+                let mut seq = serializer.serialize_tuple(inner.len())?;
                 for item in inner.iter() {
                     seq.serialize_element(item)?;
                 }

@@ -1236,4 +1236,29 @@ mod value_tests {
             );
         }
     }
+
+    #[test]
+    fn serde_bigint_beyond_i128_errors() {
+        let value = Value::Int(Box::new(BigInt::from(1) << 200));
+        assert!(serde_json::to_string(&value).is_err());
+    }
+
+    #[test]
+    fn serde_dict_keys_not_dropped() {
+        let value = pyobj!(d = {t = (i = 1, i = 2) => i = 3});
+        let bytes = to_vec(&value, SerOptions::new()).unwrap();
+        assert_eq!(value_from_slice(&bytes, DeOptions::new()).unwrap(), value);
+
+        let value = pyobj!(d = {i = 1 => s = "a"});
+        assert_eq!(serde_json::to_string(&value).unwrap(), r#"{"1":"a"}"#);
+    }
+
+    #[test]
+    fn serde_frozenset_key_stays_hashable() {
+        // serde has no set type, so a frozenset key comes back as a tuple.
+        let value = pyobj!(d = {fs = (i = 1) => i = 2});
+        let bytes = to_vec(&value, SerOptions::new()).unwrap();
+        let decoded = value_from_slice(&bytes, DeOptions::new()).unwrap();
+        assert_eq!(decoded, pyobj!(d = {t = (i = 1) => i = 2}));
+    }
 }
