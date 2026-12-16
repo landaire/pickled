@@ -973,7 +973,10 @@ impl<R: Read> Deserializer<R> {
                         Item::Value(V::Object(shared)) => {
                             // GET handed out an Rc clone, so mutating through the
                             // shared cell also updates the memoized instance.
-                            shared.inner_mut().__setstate__(state);
+                            shared
+                                .inner_mut()
+                                .__setstate__(state)
+                                .map_err(|e| self.positioned(e))?;
                             self.push_val(V::Object(shared));
                         }
                         // Legacy: a non-object standin is replaced by the state.

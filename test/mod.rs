@@ -374,9 +374,9 @@ mod value_tests {
                 if uses_newobj {
                     let mut class_obj = DictObject::new("__main__".into(), "Class".into());
                     if pyver == 2 {
-                        class_obj.__setstate__(pyobj!(d={bb=b"attr" => i=5}));
+                        class_obj.__setstate__(pyobj!(d={bb=b"attr" => i=5})).unwrap();
                     } else {
-                        class_obj.__setstate__(pyobj!(d={s="attr" => i=5}));
+                        class_obj.__setstate__(pyobj!(d={s="attr" => i=5})).unwrap();
                     }
                     map.insert(
                         hpyobj!(i = 7),
@@ -938,8 +938,9 @@ mod value_tests {
         }
 
         impl PickleObject for CustomObj {
-            fn __setstate__(&mut self, state: Value) {
+            fn __setstate__(&mut self, state: Value) -> crate::Result<()> {
                 self.state_value = Some(state);
+                Ok(())
             }
             fn class_info(&self) -> (&str, &str) {
                 (&self.module, &self.class)
@@ -1358,11 +1359,11 @@ mod value_tests {
     fn non_dict_tuple_state_kept_whole() {
         let mut obj = DictObject::new("m".into(), "C".into());
         let state = Value::Tuple(vec![Value::I64(1), Value::I64(2)].into());
-        obj.__setstate__(state.clone());
+        obj.__setstate__(state.clone()).unwrap();
         assert_eq!(obj.state().get(&hpyobj!(s = "__state__")), Some(&state));
 
         let mut obj = DictObject::new("m".into(), "C".into());
-        obj.__setstate__(pyobj!(t = (d = {s = "a" => i = 1}, d = {s = "b" => i = 2})));
+        obj.__setstate__(pyobj!(t = (d = {s = "a" => i = 1}, d = {s = "b" => i = 2}))).unwrap();
         assert_eq!(obj.state().get(&hpyobj!(s = "a")), Some(&pyobj!(i = 1)));
         assert_eq!(obj.state().get(&hpyobj!(s = "b")), Some(&pyobj!(i = 2)));
         assert_eq!(obj.state().get(&hpyobj!(s = "__state__")), None);

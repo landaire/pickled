@@ -56,8 +56,11 @@ pub trait PickleObject: fmt::Debug + fmt::Display {
     /// `__dict__` directly and applying slot state via `setattr`.
     ///
     /// The `state` is typically a Dict (for `__dict__` update), or a 2-tuple
-    /// `(dict_state, slot_state)` when the object has `__slots__`.
-    fn __setstate__(&mut self, _state: Value) {}
+    /// `(dict_state, slot_state)` when the object has `__slots__`. An error
+    /// fails decoding.
+    fn __setstate__(&mut self, _state: Value) -> Result<(), Error> {
+        Ok(())
+    }
 
     /// `__setitem__`: called by SETITEM/SETITEMS opcodes.
     ///
@@ -191,7 +194,7 @@ impl fmt::Display for DictObject {
 }
 
 impl PickleObject for DictObject {
-    fn __setstate__(&mut self, state: Value) {
+    fn __setstate__(&mut self, state: Value) -> Result<(), Error> {
         // CPython BUILD logic:
         // 1. A (dict_state, slot_state) 2-tuple is split
         // 2. Update __dict__ with dict_state
@@ -241,6 +244,8 @@ impl PickleObject for DictObject {
                 self.state.insert(k.clone(), v.clone());
             }
         }
+
+        Ok(())
     }
 
     fn __setitem__(&mut self, key: Value, value: Value) -> Result<(), Error> {
