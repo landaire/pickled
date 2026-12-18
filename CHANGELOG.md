@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.0.0 - Unreleased
+## 2.0.0 - Dec 2026
 
 First release as `pickled`, forked from serde-pickle 1.1.1. See "Differences
 from serde-pickle" in the README for migration notes.

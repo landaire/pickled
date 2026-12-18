@@ -1,6 +1,6 @@
 [package]
 name = "pickled"
-version = "2.0.0-beta.1"
+version = "2.0.0"
 authors = ["Lander Brandt", "Georg Brandl <georg@python.org>"]
 license = "MIT OR Apache-2.0"
 description = "A serde-based serialization library for Python's pickle format"
