@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.0.1 - Dec 2026
 
 - Decode dicts faster and with a lower peak: small dicts no longer build a
   hash index while decoding, the index uses foldhash, and an object's state
