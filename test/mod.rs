@@ -1556,6 +1556,22 @@ mod value_tests {
     }
 
     #[test]
+    fn batches_with_repeated_keys_keep_the_first_position() {
+        // Batches of every path: linear, scratch table, and indexed.
+        for len in [6, 20, 64, 200] {
+            let mut dict = crate::Dict::new();
+            dict.insert(HashableValue::I64(0), Value::None);
+            let batch = (0..len).chain(0..len).map(|i| (HashableValue::I64(i), Value::I64(i)));
+            dict.extend(batch.chain([(HashableValue::F64(1.0), Value::I64(-1))]));
+
+            assert_eq!(dict.len(), len as usize, "len {len}");
+            assert_eq!(dict.keys().next(), Some(&HashableValue::I64(0)), "len {len}");
+            assert_eq!(dict.get(&HashableValue::I64(0)), Some(&Value::I64(0)), "len {len}");
+            assert_eq!(dict.as_slice()[1], (HashableValue::I64(1), Value::I64(-1)), "len {len}");
+        }
+    }
+
+    #[test]
     fn decoded_dicts_of_any_size_find_their_keys() {
         // Sizes around the index thresholds, with keys inserted in reverse.
         for len in [8, 9, 30, 64, 65, 2500] {

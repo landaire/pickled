@@ -20,7 +20,7 @@ paste = "1.0.15"
 criterion = { version = "0.8.2", optional = true }
 encoding_rs = { version = "0.8.44", optional = true }
 dhat = { version = "0.3.3", optional = true }
-hashbrown = { version = "0.17.2", default-features = false }
+hashbrown = { version = "0.17.2", default-features = false, features = ["default-hasher"] }
 
 [features]
 default = []

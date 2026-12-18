@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Decode dicts faster and with a lower peak: small dicts no longer build a
+  hash index while decoding, the index uses foldhash, and an object's state
+  dict is moved into it rather than rehashed.
+
 ## 2.0.0 - Dec 2026
 
 First release as `pickled`, forked from serde-pickle 1.1.1. See "Differences

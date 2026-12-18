@@ -25,7 +25,7 @@ use std::fmt;
 use std::hash::BuildHasher;
 use std::hash::Hash;
 use std::hash::Hasher;
-use std::hash::RandomState;
+use hashbrown::DefaultHashBuilder;
 use std::mem;
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
@@ -501,9 +501,9 @@ where
 /// Since NaN != NaN, a NaN key is never found by lookup; Python finds one
 /// only by identity.
 ///
-/// Pickle dicts and object-state maps are overwhelmingly tiny, so a small
-/// dict is just its entry `Vec`, searched linearly. A dict past a few
-/// entries also gets a hash index with a per-dict random seed.
+/// Pickle dicts and object-state maps are overwhelmingly small, so a dict of
+/// up to 64 entries is just its entry `Vec`, searched linearly. A longer dict
+/// also gets a hash index with a per-dict random seed.
 #[derive(Clone)]
 pub struct Dict {
     repr: Repr,
@@ -512,8 +512,12 @@ pub struct Dict {
 type Entry = (HashableValue, Value);
 
 impl Dict {
-    /// Dicts longer than this get a hash index.
-    const INDEX_FROM: usize = 8;
+    /// Dicts longer than this get a hash index. Shorter ones are searched
+    /// linearly: the index would cost a large share of their memory.
+    const INDEX_FROM: usize = 64;
+
+    /// Batches up to this size are deduplicated by linear search.
+    const SCAN_BATCH: usize = 8;
 
     pub fn new() -> Self {
         Self {
@@ -630,19 +634,10 @@ impl Dict {
         }
     }
 
-    /// Drop spare capacity left by batched inserts. A dict of up to
-    /// `KEEP_INDEX_FROM` entries also drops its index: a scan of that many is
-    /// cheap, and the index would cost a large share of the dict's memory.
+    /// Drop spare capacity left by batched inserts.
     pub(crate) fn shrink_to_fit(&mut self) {
-        const KEEP_INDEX_FROM: usize = 64;
-
         match &mut self.repr {
             Repr::Small(entries) => entries.shrink_to_fit(),
-            Repr::Indexed(indexed) if indexed.entries.len() <= KEEP_INDEX_FROM => {
-                let mut entries = mem::take(&mut indexed.entries);
-                entries.shrink_to_fit();
-                self.repr = Repr::Small(entries);
-            }
             Repr::Indexed(indexed) => {
                 let Indexed {
                     entries,
@@ -653,6 +648,48 @@ impl Dict {
                 positions.shrink_to_fit(|&slot| hasher.hash_one(&entries[slot as usize].0));
             }
         }
+    }
+
+    /// Insert a batch into an unindexed dict that stays at most `INDEX_FROM`
+    /// long, finding repeated keys with a scratch table shared by all dicts
+    /// on the thread. Returns the batch untouched when the scratch table is
+    /// in use.
+    fn extend_small(&mut self, batch: Vec<Entry>) -> Option<Vec<Entry>> {
+        thread_local! {
+            static SCRATCH: RefCell<(HashTable<u32>, DefaultHashBuilder)> =
+                RefCell::new((HashTable::new(), DefaultHashBuilder::default()));
+        }
+
+        let Repr::Small(entries) = &mut self.repr else {
+            return Some(batch);
+        };
+        SCRATCH.with(|scratch| {
+            let Ok(mut scratch) = scratch.try_borrow_mut() else {
+                return Some(batch);
+            };
+            let (positions, hasher) = &mut *scratch;
+            positions.clear();
+            for (idx, (key, _)) in entries.iter().enumerate() {
+                let hash = hasher.hash_one(key);
+                positions.insert_unique(hash, position_slot(idx), |&slot| {
+                    hasher.hash_one(&entries[slot as usize].0)
+                });
+            }
+            for (key, value) in batch {
+                let hash = hasher.hash_one(&key);
+                match positions.find(hash, |&slot| entries[slot as usize].0 == key) {
+                    Some(&slot) => entries[slot as usize].1 = value,
+                    None => {
+                        let slot = position_slot(entries.len());
+                        entries.push((key, value));
+                        positions.insert_unique(hash, slot, |&slot| {
+                            hasher.hash_one(&entries[slot as usize].0)
+                        });
+                    }
+                }
+            }
+            None
+        })
     }
 
     fn take_entries(&mut self) -> Vec<Entry> {
@@ -705,9 +742,17 @@ impl Default for Dict {
 /// last value.
 impl Extend<(HashableValue, Value)> for Dict {
     fn extend<I: IntoIterator<Item = (HashableValue, Value)>>(&mut self, iter: I) {
-        let iter = iter.into_iter();
-        self.reserve(iter.size_hint().0);
-        for (k, v) in iter {
+        let mut batch: Vec<Entry> = iter.into_iter().collect();
+        self.reserve(batch.len());
+        let fits_small =
+            matches!(&self.repr, Repr::Small(entries) if entries.len() + batch.len() <= Self::INDEX_FROM);
+        if fits_small && batch.len() > Self::SCAN_BATCH {
+            match self.extend_small(batch) {
+                None => return,
+                Some(rest) => batch = rest,
+            }
+        }
+        for (k, v) in batch {
             self.insert(k, v);
         }
     }
@@ -758,13 +803,13 @@ impl Repr {
 struct Indexed {
     entries: Vec<Entry>,
     positions: HashTable<u32>,
-    // Seeded per dict, so crafted keys cannot force collisions.
-    hasher: RandomState,
+    // Seeded per dict, so crafted keys cannot be chosen to collide.
+    hasher: DefaultHashBuilder,
 }
 
 impl Indexed {
     fn new(entries: Vec<Entry>) -> Self {
-        let hasher = RandomState::new();
+        let hasher = DefaultHashBuilder::default();
         // Sized for the entries' capacity, which `reserve` set for the batch
         // being inserted.
         let mut positions = HashTable::with_capacity(entries.capacity());

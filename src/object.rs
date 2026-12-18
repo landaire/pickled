@@ -217,6 +217,9 @@ impl PickleObject for DictObject {
 
         // Apply dict_state (__dict__.update equivalent)
         match dict_state {
+            // The usual case: a fresh instance takes the whole dict, which
+            // keeps its index instead of hashing every key again.
+            Value::Dict(d) if self.state.is_empty() => self.state = d.into_raw_or_cloned(),
             Value::Dict(d) => {
                 let d = d.inner();
                 self.state.extend(d.iter().map(|(k, v)| (k.clone(), v.clone())));
